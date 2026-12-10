@@ -35,16 +35,15 @@ func newScheduleCmd() *cobra.Command {
 	var dryRun bool
 	text := localizedText()
 	cmd := &cobra.Command{
-		Use:       "schedule [provider]",
-		Aliases:   []string{"sched"},
-		Short:     text.scheduleShort,
-		Long:      text.scheduleLong,
-		Args:      cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs),
-		ValidArgs: []string{"claude", "codex", "opencode-go", "all"},
+		Use:     "schedule [selector]",
+		Aliases: []string{"sched"},
+		Short:   text.scheduleShort,
+		Long:    text.scheduleLong,
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := "all"
-			if len(args) > 0 {
-				name = args[0]
+			name, err := selectorFrom(cmd, args)
+			if err != nil {
+				return err
 			}
 			cfg, err := config.Load()
 			if err != nil {
@@ -65,6 +64,7 @@ func newScheduleCmd() *cobra.Command {
 	}
 	cmd.Flags().DurationVar(&every, "every", 0, text.scheduleEveryFlag)
 	cmd.Flags().StringArrayVar(&at, "at", nil, text.scheduleAtFlag)
+	cmd.Flags().String(providerFlagName, "", text.providerFlag)
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, text.pingDryRunFlag)
 	return cmd
 }
@@ -140,7 +140,7 @@ func (s scheduleSpec) nextRun(now time.Time) time.Time {
 func runSchedule(ctx context.Context, out io.Writer, text cliText, providers []provider.Provider, spec scheduleSpec, dryRun bool) error {
 	names := make([]string, len(providers))
 	for i, p := range providers {
-		names[i] = p.Name()
+		names[i] = p.Account().Key.String()
 	}
 	fmt.Fprintf(out, text.scheduleStartedFmt, strings.Join(names, ", "), scheduleDescription(spec), dryRunNote(dryRun))
 

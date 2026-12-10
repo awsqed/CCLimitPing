@@ -31,10 +31,9 @@ func TestReadClaudeCountsOneEntryPerRequest(t *testing.T) {
 		// A local error rendered as an assistant turn never reached the API.
 		claudeLine(now, "msg_4", "req_4", "<synthetic>", 1, 1, 1, 1),
 	})
-	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 
 	start := startOfDay(now)
-	byModel, available, err := readDay(readClaude, start)
+	byModel, available, err := readDay(func(since time.Time, add sink) (bool, error) { return readClaude(dir, since, add) }, start)
 	if err != nil {
 		t.Fatalf("readClaude() error = %v", err)
 	}
@@ -65,9 +64,8 @@ func TestReadClaudeKeepsTheFinalLineOfAStreamedReply(t *testing.T) {
 	writeClaudeTranscriptIn(t, dir, "project-a", "agent-a1.jsonl", []string{
 		claudeLine(now, "msg_1", "req_1", "claude-opus-5", 10, 100, 1000, 6),
 	})
-	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 
-	byModel, _, err := readDay(readClaude, startOfDay(now))
+	byModel, _, err := readDay(func(since time.Time, add sink) (bool, error) { return readClaude(dir, since, add) }, startOfDay(now))
 	if err != nil {
 		t.Fatalf("readClaude() error = %v", err)
 	}
@@ -82,9 +80,9 @@ func TestReadClaudeSeparatesOneHourCacheWrites(t *testing.T) {
 		`"model":"claude-opus-5","usage":{"input_tokens":1,"cache_creation_input_tokens":300,`+
 		`"cache_read_input_tokens":0,"output_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":100,`+
 		`"ephemeral_1h_input_tokens":200}}}}`, now.UTC().Format(time.RFC3339Nano))
-	t.Setenv("CLAUDE_CONFIG_DIR", writeClaudeTranscript(t, "project-a", "session.jsonl", []string{line}))
+	dir := writeClaudeTranscript(t, "project-a", "session.jsonl", []string{line})
 
-	byModel, _, err := readDay(readClaude, startOfDay(now))
+	byModel, _, err := readDay(func(since time.Time, add sink) (bool, error) { return readClaude(dir, since, add) }, startOfDay(now))
 	if err != nil {
 		t.Fatalf("readClaude() error = %v", err)
 	}
@@ -105,10 +103,9 @@ func TestReadClaudeSkipsTranscriptsUntouchedToday(t *testing.T) {
 	if err := os.Chtimes(path, stale, stale); err != nil {
 		t.Fatalf("Chtimes() error = %v", err)
 	}
-	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 
 	start := startOfDay(now)
-	byModel, _, err := readDay(readClaude, start)
+	byModel, _, err := readDay(func(since time.Time, add sink) (bool, error) { return readClaude(dir, since, add) }, start)
 	if err != nil {
 		t.Fatalf("readClaude() error = %v", err)
 	}
@@ -118,22 +115,15 @@ func TestReadClaudeSkipsTranscriptsUntouchedToday(t *testing.T) {
 }
 
 func TestReadClaudeReportsUnavailableWithoutAProjectsDir(t *testing.T) {
-	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	dir := t.TempDir()
 
 	start := startOfDay(time.Now())
-	_, available, err := readDay(readClaude, start)
+	_, available, err := readDay(func(since time.Time, add sink) (bool, error) { return readClaude(dir, since, add) }, start)
 	if err != nil {
 		t.Fatalf("readClaude() error = %v", err)
 	}
 	if available {
 		t.Fatal("readClaude() available = true, want false when Claude Code has never run here")
-	}
-}
-
-func TestClaudeRootsSplitsTheConfigDirList(t *testing.T) {
-	t.Setenv("CLAUDE_CONFIG_DIR", "/one, /two ,")
-	if got := claudeRoots(); len(got) != 2 || got[0] != "/one" || got[1] != "/two" {
-		t.Fatalf("claudeRoots() = %v, want both entries trimmed", got)
 	}
 }
 

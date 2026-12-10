@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -72,7 +73,7 @@ type Scheduler struct {
 func New(cfg config.Config, targets []Target, dryRun, live bool, out io.Writer) *Scheduler {
 	names := make([]string, len(targets))
 	for i, t := range targets {
-		names[i] = t.Provider.Name()
+		names[i] = t.Provider.Account().Key.String()
 	}
 	status := newLiveStatus(out, names, live)
 	return &Scheduler{
@@ -88,10 +89,15 @@ func New(cfg config.Config, targets []Target, dryRun, live bool, out io.Writer) 
 func (s *Scheduler) Run(ctx context.Context) {
 	names := make([]string, len(s.targets))
 	for i, t := range s.targets {
-		names[i] = t.Provider.Name()
+		names[i] = t.Provider.Account().Key.String()
 	}
 	s.log.Printf("watching %v (weekly_threshold=%.2f, reset_buffer=%s, notify=%t, dry_run=%t)",
 		names, s.cfg.WeeklyThreshold, s.cfg.ResetBuffer.Duration, s.cfg.Notify, s.dryRun)
+	// Test seam: bg tests use this to prove the scheduler was actually entered,
+	// not merely that startup readiness was published.
+	if marker := os.Getenv("LIMITPING_TEST_SCHEDULER_MARKER"); marker != "" {
+		_ = os.WriteFile(marker, []byte("entered\n"), 0o600)
+	}
 
 	var liveWG sync.WaitGroup
 	if s.live.enabled {
@@ -117,7 +123,8 @@ func (s *Scheduler) Run(ctx context.Context) {
 }
 
 func (s *Scheduler) runTarget(ctx context.Context, t Target) {
-	name := t.Provider.Name()
+	key := t.Provider.Account().Key
+	name := key.String()
 	backoff := minBackoff
 	var retry pingRetry
 	aligned := t.AlignStart.IsZero() // whether the align gate has been passed
@@ -202,7 +209,7 @@ func (s *Scheduler) runTarget(ctx context.Context, t Target) {
 				s.notify(name+": monthly limit reached", "Skipping pings until monthly reset")
 			}
 			s.live.set(name, fmt.Sprintf("monthly limit reached (%.0f%%)", u.Monthly.UsedPercent), time.Now().Add(wait))
-			if !waitWindow(ctx, name, readAt, min(wait, stateRecheck)) {
+			if !waitWindow(ctx, key, readAt, min(wait, stateRecheck)) {
 				return
 			}
 			continue
@@ -226,7 +233,7 @@ func (s *Scheduler) runTarget(ctx context.Context, t Target) {
 				s.notify(name+": weekly limit reached", "Skipping pings until weekly reset")
 			}
 			s.live.set(name, fmt.Sprintf("weekly limit reached (%.0f%%)", u.Weekly.UsedPercent), time.Now().Add(wait))
-			if !waitWindow(ctx, name, readAt, min(wait, stateRecheck)) {
+			if !waitWindow(ctx, key, readAt, min(wait, stateRecheck)) {
 				return
 			}
 			continue
@@ -245,7 +252,7 @@ func (s *Scheduler) runTarget(ctx context.Context, t Target) {
 					u.Weekly.ResetsAt.Local().Format("15:04:05"), wait.Round(time.Second))
 			}
 			s.live.set(name, fmt.Sprintf("weekly-only %.0f%% — ping at weekly reset", u.Weekly.UsedPercent), time.Now().Add(wait))
-			if !waitWindow(ctx, name, readAt, min(wait, stateRecheck)) {
+			if !waitWindow(ctx, key, readAt, min(wait, stateRecheck)) {
 				return
 			}
 			continue
@@ -262,7 +269,7 @@ func (s *Scheduler) runTarget(ctx context.Context, t Target) {
 					u.FiveHour.ResetsAt.Local().Format("15:04:05"), wait.Round(time.Second))
 			}
 			s.live.set(name, fmt.Sprintf("5h window %.0f%% — next ping", u.FiveHour.UsedPercent), time.Now().Add(wait))
-			if !waitWindow(ctx, name, readAt, min(wait, stateRecheck)) {
+			if !waitWindow(ctx, key, readAt, min(wait, stateRecheck)) {
 				return
 			}
 			continue
@@ -393,7 +400,7 @@ func (s *Scheduler) redeemExpiringCredit(ctx context.Context, t Target, u *usage
 	if !ok || !s.autoRedeems(t) {
 		return false
 	}
-	name := t.Provider.Name()
+	name := t.Provider.Account().Key.String()
 	rctx, cancel := context.WithTimeout(ctx, readTimeout)
 	res, err := redeemer.AutoRedeemResetCredit(rctx, u)
 	cancel()
@@ -551,8 +558,8 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // waitWindow is sleepCtx for waiting out one of name's windows, cut short when
 // `limitping redeem` nudges name after readAt, the read the wait is based on:
 // the card it spent may have ended the window.
-func waitWindow(ctx context.Context, name string, readAt time.Time, d time.Duration) bool {
-	return sleepOrWake(ctx, d, func() bool { return nudgedSince(name, readAt) })
+func waitWindow(ctx context.Context, key config.AccountKey, readAt time.Time, d time.Duration) bool {
+	return sleepOrWake(ctx, d, func() bool { return nudgedSince(key, readAt) })
 }
 
 // sleepOrWake is sleepCtx that also ends early, between naps, once woken

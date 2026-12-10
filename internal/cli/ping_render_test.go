@@ -35,7 +35,7 @@ func TestRunPingsReportsTheWindowStateAfterward(t *testing.T) {
 	if !strings.Contains(got, "✓ pinged") {
 		t.Fatalf("output = %q, want the ping result", got)
 	}
-	if !strings.Contains(got, "codex (plus)") || !strings.Contains(got, "5h") {
+	if !strings.Contains(got, "codex:default (plus)") || !strings.Contains(got, "5h") {
 		t.Fatalf("output = %q, want the window state after the ping", got)
 	}
 }

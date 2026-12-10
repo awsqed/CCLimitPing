@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -16,7 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -33,77 +34,51 @@ const (
 	claudeTokenEndpoint = "https://platform.claude.com/v1/oauth/token"
 )
 
-// ClaudeConfigDir is the directory Claude Code keeps its user config in:
-// $CLAUDE_CONFIG_DIR when set, else ~/.claude. settings.json, the plaintext
-// credentials file and the transcripts all live under it.
-func ClaudeConfigDir() (string, error) {
-	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
-		return dir, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".claude"), nil
+// ClaudeLocation is one Claude Code login's credential location. Dir is the
+// resolved config directory (~/.claude for the native store, the configured
+// credential_dir otherwise). DefaultStore marks the native store, whose
+// Keychain item and global config file have no per-directory suffix.
+type ClaudeLocation struct {
+	Dir          string
+	DefaultStore bool
 }
 
-// ClaudeGlobalConfigPath is Claude Code's global config file, .claude.json,
-// which holds the login's account and organization. Unlike settings.json it
-// sits in the home directory itself, not in ~/.claude — unless
-// $CLAUDE_CONFIG_DIR is set, which moves it there.
-func ClaudeGlobalConfigPath() (string, error) {
-	dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		dir = home
-	}
-	return filepath.Join(dir, ".claude.json"), nil
+// CredentialsPath is the plaintext credential file Claude Code falls back to
+// off macOS (and on macOS when the Keychain is unavailable).
+func (l ClaudeLocation) CredentialsPath() string {
+	return filepath.Join(l.Dir, ".credentials.json")
 }
 
-// claudeSecureStorageDir is where Claude Code keys its credentials, which is
-// the config dir unless CLAUDE_SECURESTORAGE_CONFIG_DIR overrides it (an empty
-// override means the default ~/.claude). custom reports whether the location
-// is anything but the default, since only then does the Keychain entry get a
-// per-directory name.
-func claudeSecureStorageDir() (dir string, custom bool, err error) {
-	if v, ok := os.LookupEnv("CLAUDE_SECURESTORAGE_CONFIG_DIR"); ok {
-		if v == "" {
-			home, herr := os.UserHomeDir()
-			if herr != nil {
-				return "", false, herr
-			}
-			return filepath.Join(home, ".claude"), false, nil
-		}
-		return v, true, nil
+// GlobalConfigPath is Claude Code's global .claude.json. The native store keeps
+// it beside ~/.claude in the home directory; a configured directory keeps it
+// inside that directory.
+func (l ClaudeLocation) GlobalConfigPath() string {
+	if l.DefaultStore {
+		return filepath.Join(filepath.Dir(l.Dir), ".claude.json")
 	}
-	custom = strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")) != ""
-	dir, err = ClaudeConfigDir()
-	return dir, custom, err
+	return filepath.Join(l.Dir, ".claude.json")
 }
 
 // claudeKeychainService names the Keychain item the way Claude Code does: a
-// non-default config dir gets its own item, suffixed with a hash of the dir,
-// so several Claude Code installs never share one login.
-func claudeKeychainService() string {
-	dir, custom, err := claudeSecureStorageDir()
-	if err != nil || !custom {
+// non-default config dir gets its own item, suffixed with a hash of the dir, so
+// several Claude Code installs never share one login.
+func claudeKeychainService(loc ClaudeLocation) string {
+	if loc.DefaultStore {
 		return claudeKeychainServiceBase
 	}
-	sum := sha256.Sum256([]byte(dir))
+	sum := sha256.Sum256([]byte(loc.Dir))
 	return claudeKeychainServiceBase + "-" + hex.EncodeToString(sum[:])[:8]
 }
 
-// claudeCredentialsPath is the plaintext store Claude Code falls back to off
-// macOS (and on macOS when the Keychain is unavailable).
-func claudeCredentialsPath() (string, error) {
-	dir, _, err := claudeSecureStorageDir()
-	if err != nil {
-		return "", err
+// ClaudeEnv adjusts a child environment for one Claude Code login. The native
+// store uses no credential environment variables at all; an explicit store
+// points CLAUDE_CONFIG_DIR at it and never lets a secure-storage override
+// redirect the credentials elsewhere.
+func ClaudeEnv(base []string, loc ClaudeLocation) []string {
+	if loc.DefaultStore {
+		return OverrideEnv(base, nil, "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")
 	}
-	return filepath.Join(dir, ".credentials.json"), nil
+	return OverrideEnv(base, map[string]string{"CLAUDE_CONFIG_DIR": loc.Dir}, "CLAUDE_SECURESTORAGE_CONFIG_DIR")
 }
 
 // authHTTPClient performs the OAuth refresh requests; swapped in tests (the
@@ -114,19 +89,36 @@ var authHTTPClient = http.DefaultClient
 // they never read from — or write fake credentials into — the real Keychain.
 var claudeKeychainEnabled = runtime.GOOS == "darwin"
 
-// ClaudeAuth provides a current Claude access token, reloading from the store
-// (Keychain on macOS, ~/.claude/.credentials.json elsewhere) and refreshing via
-// the refresh token when needed.
+// claudeSource records where the last successful credential load came from, so
+// a refresh writes back to exactly that store and nowhere else.
+type claudeSource struct {
+	keychain bool
+	path     string // plaintext source
+	service  string // keychain source
+	account  string // keychain item account
+}
+
+// ClaudeAuth provides a current Claude access token, reloading from the
+// account's store (Keychain on macOS, its .credentials.json elsewhere) and
+// refreshing via the refresh token when needed.
 type ClaudeAuth struct {
+	loc     ClaudeLocation
 	mu      sync.Mutex
 	access  string
 	refresh string
-	account string         // Keychain account, needed for write-back (macOS)
 	wrapper map[string]any // full "claudeAiOauth" object, preserved on write-back
+	source  claudeSource
 }
 
-// NewClaudeAuth returns an empty holder; the token is loaded lazily.
-func NewClaudeAuth() *ClaudeAuth { return &ClaudeAuth{} }
+// NewClaudeAuth returns an empty holder for one location; the token is loaded
+// lazily.
+func NewClaudeAuth(loc ClaudeLocation) *ClaudeAuth { return &ClaudeAuth{loc: loc} }
+
+// GlobalConfigPath is Claude Code's global .claude.json for this location.
+func (a *ClaudeAuth) GlobalConfigPath() string { return a.loc.GlobalConfigPath() }
+
+// Env adjusts a child environment for this location.
+func (a *ClaudeAuth) Env(base []string) []string { return ClaudeEnv(base, a.loc) }
 
 // Token returns a cached access token, loading from the store on first use.
 func (a *ClaudeAuth) Token(ctx context.Context) (string, error) {
@@ -153,7 +145,7 @@ func (a *ClaudeAuth) Reload(ctx context.Context) (string, error) {
 }
 
 // Refresh exchanges the refresh token for a new access token and writes the
-// rotated credentials back to the store so the official CLI stays in sync.
+// rotated credentials back to the store they came from.
 func (a *ClaudeAuth) Refresh(ctx context.Context) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -164,6 +156,12 @@ func (a *ClaudeAuth) Refresh(ctx context.Context) (string, error) {
 	}
 	if a.refresh == "" {
 		return "", fmt.Errorf("claude: no refresh token available")
+	}
+	// A Keychain item whose account field could not be read cannot be updated
+	// without guessing at which item to change, so fail before rotating the
+	// token rather than leaving the CLI with a stale one.
+	if a.source.keychain && a.source.account == "" {
+		return "", errors.New("claude token refresh: the Keychain item account could not be determined; not rotating the token")
 	}
 
 	body, _ := json.Marshal(map[string]string{
@@ -199,16 +197,19 @@ func (a *ClaudeAuth) Refresh(ctx context.Context) (string, error) {
 	if tok.RefreshToken != "" {
 		a.refresh = tok.RefreshToken
 	}
-	a.persistLocked(tok.ExpiresIn)
+	if err := a.persistLocked(tok.ExpiresIn); err != nil {
+		// The rotated token stays in memory for this process; the caller sees
+		// a sanitized persistence error and no token material.
+		return a.access, fmt.Errorf("claude token refresh: saving the rotated credentials: %w", err)
+	}
 	return a.access, nil
 }
 
 func (a *ClaudeAuth) loadLocked() error {
-	raw, account, err := readClaudeBlob()
+	raw, source, err := readClaudeBlob(a.loc)
 	if err != nil {
 		return err
 	}
-	a.account = account
 	var outer map[string]any
 	if err := json.Unmarshal(raw, &outer); err != nil {
 		return fmt.Errorf("claude credentials: invalid JSON: %w", err)
@@ -218,19 +219,24 @@ func (a *ClaudeAuth) loadLocked() error {
 	if inner, ok := outer["claudeAiOauth"].(map[string]any); ok {
 		wrapper = inner
 	}
-	a.wrapper = wrapper
-	a.access, _ = wrapper["accessToken"].(string)
-	a.refresh, _ = wrapper["refreshToken"].(string)
-	if a.access == "" {
+	access, _ := wrapper["accessToken"].(string)
+	refresh, _ := wrapper["refreshToken"].(string)
+	if access == "" {
 		return fmt.Errorf("claude credentials: no accessToken found")
 	}
+	// Commit the source together with the values parsed from it. A malformed
+	// reload must leave the previous store's token and write destination
+	// untouched, or a 401 retry could rotate the old token into a new item.
+	a.source = source
+	a.wrapper = wrapper
+	a.access = access
+	a.refresh = refresh
 	return nil
 }
 
-// persistLocked writes the updated tokens back to the same store, preserving
-// other fields. Best-effort: a failure here doesn't break the running session,
-// it just means we may have to refresh again next time.
-func (a *ClaudeAuth) persistLocked(expiresIn int64) {
+// persistLocked writes the updated tokens back to the exact store the last
+// load came from, preserving other fields.
+func (a *ClaudeAuth) persistLocked(expiresIn int64) error {
 	if a.wrapper == nil {
 		a.wrapper = map[string]any{}
 	}
@@ -242,64 +248,80 @@ func (a *ClaudeAuth) persistLocked(expiresIn int64) {
 	out := map[string]any{"claudeAiOauth": a.wrapper}
 	blob, err := json.Marshal(out)
 	if err != nil {
-		return
+		return err
 	}
-	_ = writeClaudeBlob(blob, a.account)
+	return writeClaudeBlob(blob, a.source)
 }
 
-// readClaudeBlob returns the raw credentials JSON and (on macOS) the Keychain
-// account name for write-back.
-func readClaudeBlob() (raw []byte, account string, err error) {
-	service := claudeKeychainService()
+// readClaudeBlob returns the raw credentials JSON and where they came from.
+func readClaudeBlob(loc ClaudeLocation) (raw []byte, source claudeSource, err error) {
+	service := claudeKeychainService(loc)
 	if claudeKeychainEnabled {
-		out, err := exec.Command("security", "find-generic-password",
-			"-s", service, "-w").Output()
-		if err == nil && len(bytes.TrimSpace(out)) > 0 {
-			return bytes.TrimSpace(out), keychainAccount(service), nil
+		blob, account, ok := claudeKeychainRead(service)
+		if ok {
+			return blob, claudeSource{
+				keychain: true,
+				service:  service,
+				account:  account,
+			}, nil
 		}
-		// fall through to file fallback
+		// fall through to the plaintext fallback
 	}
-	path, perr := claudeCredentialsPath()
-	if perr != nil {
-		return nil, "", perr
-	}
+	path := loc.CredentialsPath()
 	b, ferr := os.ReadFile(path)
 	if ferr != nil {
 		if claudeKeychainEnabled {
-			return nil, "", fmt.Errorf("claude credentials not found in Keychain (%q) or %s", service, path)
+			return nil, claudeSource{}, fmt.Errorf("claude credentials not found in Keychain (%q) or %s", service, path)
 		}
-		return nil, "", fmt.Errorf("claude credentials not found at %s: %w", path, ferr)
+		return nil, claudeSource{}, fmt.Errorf("claude credentials not found at %s: %w", path, ferr)
 	}
-	return b, "", nil
+	return b, claudeSource{path: path}, nil
 }
 
-var acctRe = regexp.MustCompile(`"acct"<blob>="([^"]*)"`)
+var (
+	acctRe     = regexp.MustCompile(`"acct"<blob>="([^"]*)"`)
+	passwordRe = regexp.MustCompile(`(?m)^password: (".*")$`)
+)
 
-// keychainAccount reads the account field of the Claude Code credentials item
-// so we can update (not duplicate) it on write-back.
-func keychainAccount(service string) string {
-	out, err := exec.Command("security", "find-generic-password",
-		"-s", service).CombinedOutput()
-	if err != nil {
-		return ""
+// claudeKeychainRead is one `security` lookup for both the secret and the item
+// account. Reading them separately could pair the secret of one duplicate
+// service item with the account of another, making write-back update the wrong
+// login.
+var claudeKeychainRead = readClaudeKeychain
+
+func readClaudeKeychain(service string) ([]byte, string, bool) {
+	cmd := exec.Command("security", "find-generic-password", "-s", service, "-g")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, "", false
 	}
-	if m := acctRe.FindSubmatch(out); m != nil {
-		return string(m[1])
+	m := passwordRe.FindStringSubmatch(stderr.String())
+	if m == nil {
+		return nil, "", false
 	}
-	return ""
+	password, err := strconv.Unquote(m[1])
+	if err != nil || password == "" {
+		return nil, "", false
+	}
+	account := ""
+	if a := acctRe.FindSubmatch(stdout.Bytes()); a != nil {
+		account = string(a[1])
+	}
+	return []byte(password), account, true
 }
 
-func writeClaudeBlob(blob []byte, account string) error {
-	if claudeKeychainEnabled {
-		args := []string{"add-generic-password", "-U", "-s", claudeKeychainService(), "-w", string(blob)}
-		if account != "" {
-			args = append(args, "-a", account)
+func writeClaudeBlob(blob []byte, source claudeSource) error {
+	if source.keychain {
+		args := []string{"add-generic-password", "-U", "-s", source.service, "-w", string(blob)}
+		if source.account != "" {
+			args = append(args, "-a", source.account)
 		}
 		return exec.Command("security", args...).Run()
 	}
-	path, err := claudeCredentialsPath()
-	if err != nil {
-		return err
+	if source.path == "" {
+		return errors.New("no credential store was loaded")
 	}
-	return os.WriteFile(path, blob, 0o600)
+	return os.WriteFile(source.path, blob, 0o600)
 }

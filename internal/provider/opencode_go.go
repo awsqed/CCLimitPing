@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wavever/CCLimitPing/internal/auth"
 	"github.com/wavever/CCLimitPing/internal/config"
 	"github.com/wavever/CCLimitPing/internal/usage"
 )
@@ -40,14 +41,25 @@ const (
 // the credentials the opencode CLI already holds, including the OAuth refresh
 // it performs, and no separate login or key is needed.
 type OpenCodeGo struct {
-	cfg config.ProviderConfig
+	account config.Account
 }
 
-func NewOpenCodeGo(cfg config.ProviderConfig) *OpenCodeGo {
-	return &OpenCodeGo{cfg: cfg}
+func NewOpenCodeGo(account config.Account) *OpenCodeGo {
+	return &OpenCodeGo{account: account}
 }
 
-func (o *OpenCodeGo) Name() string { return "opencode-go" }
+func (o *OpenCodeGo) Account() config.Account { return o.account }
+
+// OpenCodeGo only runs as a native, default-store singleton in this release.
+// An explicit credential directory cannot be isolated from the user's login
+// until CLI login isolation is verified, so it is rejected rather than served
+// from an ambient login.
+func (o *OpenCodeGo) checkNativeRoute() error {
+	if !o.account.DefaultStore {
+		return fmt.Errorf("%s: explicit OpenCode Go credential directories are disabled until CLI login isolation is verified", o.account.Key)
+	}
+	return nil
+}
 
 // opencodeGoUsageEnvelope is the shape of
 // `opencode api experimental.usage.limits`.
@@ -79,8 +91,15 @@ func (o *OpenCodeGo) ReadUsage(ctx context.Context) (*usage.Usage, error) {
 	// API reports one ending a full 5h from the moment it handles the request.
 	// Read after the command, that hypothetical reset is a few seconds short of
 	// 5h and looks anchored; read before it, it is at least 5h away.
+	if err := o.checkNativeRoute(); err != nil {
+		return nil, err
+	}
 	readAt := time.Now()
-	raw, err := opencodeGoUsageJSON(ctx)
+	scratch, err := opencodeGoScratchFor(o.account)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := opencodeGoUsageJSON(ctx, o.account, scratch)
 	if err != nil {
 		return nil, err
 	}
@@ -91,14 +110,10 @@ func (o *OpenCodeGo) ReadUsage(ctx context.Context) (*usage.Usage, error) {
 // working whether or not the background server happens to be running; the
 // server it starts handles Console OAuth refresh and org selection, which a
 // direct HTTP call would have to reproduce.
-func opencodeGoUsageJSON(ctx context.Context) ([]byte, error) {
-	dir, configDir, err := opencodeGoHome()
-	if err != nil {
-		return nil, err
-	}
+func opencodeGoUsageJSON(ctx context.Context, account config.Account, scratch opencodeGoScratch) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "opencode", "--standalone", "api", "experimental.usage.limits")
-	cmd.Dir = dir
-	cmd.Env = opencodeGoEnv(configDir)
+	cmd.Dir = scratch.work
+	cmd.Env = opencodeGoEnv(os.Environ(), account, scratch)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -170,11 +185,14 @@ func opencodeGoWindow(m opencodeGoMeter, length time.Duration, now time.Time) us
 }
 
 func (o *OpenCodeGo) Trigger(ctx context.Context, dryRun bool) (*TriggerResult, error) {
-	prompt := o.cfg.Prompt
+	if err := o.checkNativeRoute(); err != nil {
+		return nil, err
+	}
+	prompt := o.account.ProviderConfig.Prompt
 	if prompt == "" {
 		prompt = opencodeGoDefaultPrompt
 	}
-	model := o.cfg.Model
+	model := o.account.ProviderConfig.Model
 	if model == "" {
 		model = opencodeGoDefaultModel
 	}
@@ -191,11 +209,14 @@ func (o *OpenCodeGo) Trigger(ctx context.Context, dryRun bool) (*TriggerResult, 
 		"--session", sessionID,
 		"--title", opencodeGoPingTitle,
 	}
-	args = append(args, o.cfg.ExtraArgs...)
+	args = append(args, o.account.ProviderConfig.ExtraArgs...)
 	args = append(args, prompt)
 	res := &TriggerResult{
 		Command: "opencode " + shellJoin(args),
 		Model:   model,
+	}
+	if _, err := opencodeGoScratchLocation(o.account); err != nil {
+		return res, err
 	}
 	if dryRun {
 		return res, nil
@@ -211,14 +232,14 @@ func (o *OpenCodeGo) Trigger(ctx context.Context, dryRun bool) (*TriggerResult, 
 	// AGENTS.md the working directory carries, decides to do work, and turns a
 	// one-request ping into a long tool loop — the very cost the ping exists to
 	// avoid.
-	dir, configDir, err := opencodeGoHome()
+	scratch, err := opencodeGoScratchFor(o.account)
 	if err != nil {
 		return res, err
 	}
-	cmd.Dir = dir
-	cmd.Env = opencodeGoEnv(configDir)
+	cmd.Dir = scratch.work
+	cmd.Env = opencodeGoEnv(os.Environ(), o.account, scratch)
 	err = cmd.Run()
-	opencodeGoDeleteSession(sessionID, dir, cmd.Env)
+	opencodeGoDeleteSession(sessionID, scratch.work, cmd.Env)
 	if err != nil {
 		return res, fmt.Errorf("opencode run failed: %w: %s", err, opencodeGoTail(stderr.Bytes(), stdout.Bytes()))
 	}
@@ -301,44 +322,65 @@ const opencodeGoConfig = `{
 }
 `
 
-// opencodeGoHome returns the private project directory limitping's OpenCode
-// commands run in and the private config directory they load. Both live under
-// the user cache dir and are reused, so pings do not accumulate projects in
-// OpenCode's session list.
-func opencodeGoHome() (dir, configDir string, err error) {
-	base, err := os.UserCacheDir()
-	if err != nil {
-		base = os.TempDir()
-	}
-	root := filepath.Join(base, "limitping")
-	dir = filepath.Join(root, "opencode-ping")
-	configDir = filepath.Join(root, "opencode-ping-config")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", "", fmt.Errorf("create opencode ping dir: %w", err)
-	}
-	if err := os.MkdirAll(configDir, 0o700); err != nil {
-		return "", "", fmt.Errorf("create opencode ping config dir: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(configDir, "opencode.json"), []byte(opencodeGoConfig), 0o600); err != nil {
-		return "", "", fmt.Errorf("write opencode ping config: %w", err)
-	}
-	return dir, configDir, nil
+// opencodeGoScratch is one account's private OpenCode scratch space.
+type opencodeGoScratch struct {
+	work   string
+	config string
+	state  string
+	cache  string
 }
 
-// opencodeGoEnv is the current environment with OpenCode's config knobs
-// replaced by limitping's own, so the user's global AGENTS.md, plugins and
-// providers cannot enlarge the request.
-func opencodeGoEnv(configDir string) []string {
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "OPENCODE_CONFIG_DIR=") ||
-			strings.HasPrefix(kv, "OPENCODE_CONFIG_CONTENT=") ||
-			strings.HasPrefix(kv, "OPENCODE_CONFIG_PROJECT_DISABLE=") {
-			continue
-		}
-		env = append(env, kv)
+// opencodeGoScratchFor prepares (or reuses) the account's private project,
+// config, state and cache directories under <user cache>/limitping/opencode-go/
+// acct-<name>, and writes the restrictive config. A missing user cache
+// directory is reported against the account; there is no temporary fallback.
+func opencodeGoScratchFor(account config.Account) (opencodeGoScratch, error) {
+	s, err := opencodeGoScratchLocation(account)
+	if err != nil {
+		return opencodeGoScratch{}, err
 	}
-	return append(env, "OPENCODE_CONFIG_DIR="+configDir)
+	for _, dir := range []string{s.work, s.config, s.state, s.cache} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return opencodeGoScratch{}, fmt.Errorf("%s: creating OpenCode scratch space: %w", account.Key, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(s.config, "opencode.json"), []byte(opencodeGoConfig), 0o600); err != nil {
+		return opencodeGoScratch{}, fmt.Errorf("%s: writing OpenCode scratch config: %w", account.Key, err)
+	}
+	return s, nil
+}
+
+// opencodeGoScratchLocation resolves the scratch paths without creating
+// anything. Dry runs still need to know that the account has a usable cache
+// location, even though they must not leave directories behind.
+func opencodeGoScratchLocation(account config.Account) (opencodeGoScratch, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return opencodeGoScratch{}, fmt.Errorf("%s: locating the user cache directory for OpenCode's private scratch space: %w", account.Key, err)
+	}
+	root := filepath.Join(base, "limitping", "opencode-go", "acct-"+account.Key.Name)
+	return opencodeGoScratch{
+		work:   filepath.Join(root, "work"),
+		config: filepath.Join(root, "config"),
+		state:  filepath.Join(root, "state"),
+		cache:  filepath.Join(root, "cache"),
+	}, nil
+}
+
+// opencodeGoEnv builds a fresh environment for one OpenCode account: the
+// private config and work directories always, plus the data directory for an
+// explicit account. The default singleton keeps the ambient XDG data, state and
+// cache directories, exactly as the user's own OpenCode would.
+func opencodeGoEnv(base []string, account config.Account, s opencodeGoScratch) []string {
+	set := map[string]string{
+		"OPENCODE_CONFIG_DIR": s.config,
+	}
+	if !account.DefaultStore {
+		set["XDG_DATA_HOME"] = account.CredentialDir
+		set["XDG_STATE_HOME"] = s.state
+		set["XDG_CACHE_HOME"] = s.cache
+	}
+	return auth.OverrideEnv(base, set, "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_PROJECT_DISABLE")
 }
 
 // opencodeGoDeleteSession removes the ping's synthetic session, best effort:

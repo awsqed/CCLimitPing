@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/wavever/CCLimitPing/internal/auth"
 	"github.com/wavever/CCLimitPing/internal/usage"
 )
 
@@ -385,7 +384,7 @@ func (c *Claude) claim(ctx context.Context, credit usage.ResetCredit, requestID 
 	if err != nil {
 		return RedeemResult{}, claimNotSent, fmt.Errorf("claude reset: %w", err)
 	}
-	return pendingClaims{provider: "claude"}.claim(credit.ID, org, credit.Left, requestID,
+	return pendingClaims{key: c.account.Key}.claim(credit.ID, org, credit.Left, requestID,
 		func(requestID string) (RedeemResult, claimSettlement, error) {
 			return c.postClaim(ctx, org, credit.ID, requestID)
 		})
@@ -473,7 +472,7 @@ func claudeClaimInDoubt(cause error) error {
 // records it at login in its global config; the profile endpoint answers the
 // same question when that file is missing or unreadable.
 func (c *Claude) organizationUUID(ctx context.Context) (string, error) {
-	if id := claudeConfigOrganizationUUID(); id != "" {
+	if id := claudeConfigOrganizationUUID(c.loc.GlobalConfigPath()); id != "" {
 		return id, nil
 	}
 	body, err := fetchWithAuth(ctx, c.auth, func(token string) (*http.Request, error) {
@@ -501,14 +500,9 @@ func (c *Claude) organizationUUID(ctx context.Context) (string, error) {
 	return p.Organization.UUID, nil
 }
 
-// claudeConfigOrganizationUUID reads oauthAccount.organizationUuid from Claude
-// Code's global config, which lives where Claude Code puts it: under
-// CLAUDE_CONFIG_DIR when set, else the home directory.
-func claudeConfigOrganizationUUID() string {
-	path, err := auth.ClaudeGlobalConfigPath()
-	if err != nil {
-		return ""
-	}
+// claudeConfigOrganizationUUID reads oauthAccount.organizationUuid from the
+// selected account's global Claude Code config.
+func claudeConfigOrganizationUUID(path string) string {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return ""

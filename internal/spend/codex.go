@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/wavever/CCLimitPing/internal/auth"
 	"github.com/wavever/CCLimitPing/internal/pricing"
 )
 
@@ -53,9 +52,9 @@ type codexRecord struct {
 
 // readCodex feeds add every Codex request made at or after since, reporting
 // whether Codex has a sessions directory here at all.
-func readCodex(since time.Time, add sink) (bool, error) {
-	root := codexSessionsDir()
-	if root == "" || !dirExists(root) {
+func readCodex(credentialDir string, since time.Time, add sink) (bool, error) {
+	root := filepath.Join(credentialDir, "sessions")
+	if !dirExists(root) {
 		return false, nil
 	}
 	files, firstErr := transcripts(root, since)
@@ -150,14 +149,4 @@ func readCodexFile(path string, since time.Time) ([]codexRecord, error) {
 		return records, err
 	}
 	return deltas, err
-}
-
-// codexSessionsDir returns the rollout directory: $CODEX_HOME/sessions, else
-// ~/.codex/sessions.
-func codexSessionsDir() string {
-	dir, err := auth.CodexHome()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(dir, "sessions")
 }

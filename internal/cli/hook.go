@@ -7,6 +7,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/wavever/CCLimitPing/internal/activity"
+	"github.com/wavever/CCLimitPing/internal/config"
 )
 
 // maxHookInput caps how much of stdin we read; hook payloads are tiny.
@@ -25,10 +26,9 @@ type hookEvent struct {
 // pipeline. Installed via `limitping hooks install`.
 func newHookCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:           "hook [provider]",
+		Use:           "hook [kind:name]",
 		Hidden:        true,
-		Args:          cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs),
-		ValidArgs:     []string{"claude", "codex"},
+		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -43,7 +43,11 @@ func newHookCmd() *cobra.Command {
 
 // recordHookEvent decodes a hook payload and updates the activity store. All
 // errors are swallowed: a hook must be a no-op on bad input rather than fail.
-func recordHookEvent(stdin io.Reader, provider string) {
+func recordHookEvent(stdin io.Reader, selector string) {
+	key, err := config.ParseAccountKey(selector)
+	if err != nil || (key.Kind != "claude" && key.Kind != "codex") {
+		return
+	}
 	data, err := io.ReadAll(io.LimitReader(stdin, maxHookInput))
 	if err != nil || len(data) == 0 {
 		return
@@ -54,8 +58,8 @@ func recordHookEvent(stdin io.Reader, provider string) {
 	}
 	switch {
 	case activity.IsStopEvent(ev.HookEventName):
-		_ = activity.Clear(provider, ev.SessionID)
+		_ = activity.Clear(key, ev.SessionID)
 	case activity.IsRunningEvent(ev.HookEventName):
-		_ = activity.Mark(provider, ev.SessionID, ev.HookEventName)
+		_ = activity.Mark(key, ev.SessionID, ev.HookEventName)
 	}
 }

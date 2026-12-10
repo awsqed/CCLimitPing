@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +32,7 @@ func TestCodexRedeemGoesThroughAppServer(t *testing.T) {
 		return json.RawMessage(`{"outcome":"nothingToReset"}`), nil
 	})
 
-	got, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(),
+	got, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(),
 		usage.ResetCredit{ID: "RateLimitResetCredit_abc"})
 	if err != nil || got.Outcome != RedeemNothingToReset {
 		t.Fatalf("outcome = %q (err %v), want %q", got, err, RedeemNothingToReset)
@@ -53,7 +56,7 @@ func TestCodexRedeemDoesNotFallBackAfterABackendError(t *testing.T) {
 	fakeCodexAppServer(t, func(string, any) (json.RawMessage, error) {
 		return nil, &codexRPCError{Code: -32000, Message: "upstream failure"}
 	})
-	if _, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(), usage.ResetCredit{}); err == nil {
+	if _, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(), usage.ResetCredit{}); err == nil {
 		t.Fatal("expected the app-server error")
 	}
 }
@@ -70,7 +73,7 @@ func TestCodexAutoRedeemTargetsTheExpiringCreditByID(t *testing.T) {
 		{ID: "later", Status: "available", ExpiresAt: now.Add(20 * 24 * time.Hour)},
 		{ID: "soon", Status: "available", ExpiresAt: now.Add(30 * time.Minute)},
 	}}}
-	got, err := NewCodex(config.ProviderConfig{}).AutoRedeemResetCredit(context.Background(), u)
+	got, err := NewCodex(testCodexAccount(config.ProviderConfig{})).AutoRedeemResetCredit(context.Background(), u)
 	if err != nil || got.Outcome != RedeemReset {
 		t.Fatalf("outcome = %q (err %v)", got, err)
 	}
@@ -147,5 +150,117 @@ func TestCodexRPCExchangeServerGoneBeforeAnswer(t *testing.T) {
 	_, err := codexRPCExchange(io.Discard, strings.NewReader(""), "x", nil)
 	if !errors.Is(err, errCodexAppServerUnavailable) {
 		t.Fatalf("err = %v: a server that dies during the handshake never saw the request", err)
+	}
+}
+
+func TestCodexHooksUsesTheSelectedHome(t *testing.T) {
+	old := codexAppServerCall
+	var gotHome string
+	codexAppServerCall = func(_ context.Context, home, method string, _ any) (json.RawMessage, error) {
+		gotHome = home
+		if method != "hooks/list" {
+			t.Fatalf("method = %q", method)
+		}
+		return json.RawMessage(`{"data":[]}`), nil
+	}
+	t.Cleanup(func() { codexAppServerCall = old })
+	if _, err := CodexHooks(context.Background(), "/work/codex"); err != nil {
+		t.Fatal(err)
+	}
+	if gotHome != "/work/codex" {
+		t.Fatalf("home = %q, want the selected account's home", gotHome)
+	}
+}
+
+func TestCodexUsesTheSelectedHomeNotTheAmbientOne(t *testing.T) {
+	ambient := t.TempDir()
+	selected := t.TempDir()
+	write := func(dir, token, account string) {
+		body := `{"tokens":{"access_token":"` + token + `","refresh_token":"refresh-` + token + `","account_id":"` + account + `"}}`
+		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(ambient, "ambient-token", "ambient-account")
+	write(selected, "selected-token", "selected-account")
+	t.Setenv("CODEX_HOME", ambient)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	oldServer := codexAppServerCall
+	var appServerHome string
+	codexAppServerCall = func(_ context.Context, home, _ string, _ any) (json.RawMessage, error) {
+		appServerHome = home
+		return nil, fmt.Errorf("%w: test", errCodexAppServerUnavailable)
+	}
+	t.Cleanup(func() { codexAppServerCall = oldServer })
+
+	var sawUsageAuth, sawRedeemAuth string
+	useTransport(t, func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/backend-api/wham/usage":
+			sawUsageAuth = req.Header.Get("Authorization")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`)), Request: req}, nil
+		case "/backend-api/wham/rate-limit-reset-credits":
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"available_count":0}`)), Request: req}, nil
+		case "/backend-api/wham/rate-limit-reset-credits/consume":
+			sawRedeemAuth = req.Header.Get("Authorization")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"code":"nothingToReset"}`)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected request %s", req.URL)
+			return nil, nil
+		}
+	})
+
+	account := config.Account{Key: config.AccountKey{Kind: "codex", Name: "work"}, CredentialDir: selected}
+	p := NewCodex(account)
+	if _, err := p.ReadUsage(context.Background()); err != nil {
+		t.Fatalf("ReadUsage: %v", err)
+	}
+	if sawUsageAuth != "Bearer selected-token" {
+		t.Fatalf("usage Authorization = %q", sawUsageAuth)
+	}
+	if _, err := p.RedeemResetCredit(context.Background(), usage.ResetCredit{}); err != nil {
+		t.Fatalf("RedeemResetCredit: %v", err)
+	}
+	if appServerHome != selected {
+		t.Fatalf("app-server home = %q, want %q", appServerHome, selected)
+	}
+	if sawRedeemAuth != "Bearer selected-token" {
+		t.Fatalf("redeem Authorization = %q", sawRedeemAuth)
+	}
+	for _, dir := range []string{ambient, selected} {
+		data, err := os.ReadFile(filepath.Join(dir, "auth.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dir == ambient && !strings.Contains(string(data), "ambient-token") {
+			t.Fatalf("ambient auth changed: %s", data)
+		}
+		if dir == selected && !strings.Contains(string(data), "selected-token") {
+			t.Fatalf("selected auth changed: %s", data)
+		}
+	}
+}
+
+func TestCodexAppServerChildGetsTheSelectedHome(t *testing.T) {
+	ambient := t.TempDir()
+	selected := t.TempDir()
+	t.Setenv("CODEX_HOME", ambient)
+	marker := filepath.Join(t.TempDir(), "codex-home")
+	bin := t.TempDir()
+	script := "#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > " + marker + "\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if _, err := runCodexAppServer(context.Background(), selected, "test/method", nil); err == nil {
+		t.Fatal("expected the fake codex to fail")
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != selected {
+		t.Fatalf("CODEX_HOME = %q, want %q", got, selected)
 	}
 }

@@ -16,8 +16,8 @@ import (
 //	<config dir>/nudge/<provider>   touched on each nudge; its mtime is the signal
 
 // Nudge wakes the watch loops waiting on provider.
-func Nudge(provider string) error {
-	path, err := nudgePath(provider)
+func Nudge(key config.AccountKey) error {
+	path, err := nudgePath(key)
 	if err != nil {
 		return err
 	}
@@ -27,9 +27,9 @@ func Nudge(provider string) error {
 	return os.WriteFile(path, []byte(time.Now().Format(time.RFC3339)+"\n"), 0o644)
 }
 
-// nudgedSince reports whether provider was nudged after t.
-func nudgedSince(provider string, t time.Time) bool {
-	path, err := nudgePath(provider)
+// nudgedSince reports whether the account was nudged after t.
+func nudgedSince(key config.AccountKey, t time.Time) bool {
+	path, err := nudgePath(key)
 	if err != nil {
 		return false
 	}
@@ -37,10 +37,10 @@ func nudgedSince(provider string, t time.Time) bool {
 	return err == nil && info.ModTime().After(t)
 }
 
-func nudgePath(provider string) (string, error) {
+func nudgePath(key config.AccountKey) (string, error) {
 	dir, err := config.Dir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "nudge", provider), nil
+	return filepath.Join(key.StatePath(filepath.Join(dir, "nudge", "accounts")), "changed"), nil
 }

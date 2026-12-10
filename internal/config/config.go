@@ -72,26 +72,30 @@ type Config struct {
 	// means no restriction.
 	ActiveHours Hours `toml:"active_hours"`
 
-	Claude     ProviderConfig `toml:"claude"`
-	Codex      ProviderConfig `toml:"codex"`
-	OpenCodeGo ProviderConfig `toml:"opencode_go"`
+	// Each kind is an array of accounts; TOML keys are the kind names and each
+	// entry may name a login and its credential directory.
+	Claude     []AccountConfig `toml:"claude"`
+	Codex      []AccountConfig `toml:"codex"`
+	OpenCodeGo []AccountConfig `toml:"opencode_go"`
 }
 
-// Default returns the built-in defaults used when no config file exists.
+// Default returns the built-in defaults used when no config file exists. Each
+// kind starts as a single unnamed account, which Accounts resolves to
+// "default".
 func Default() Config {
 	return Config{
 		WeeklyThreshold: 0.99,
 		ResetBuffer:     Duration{10 * time.Second},
 		Notify:          true,
 		UsageDisplay:    "used",
-		Claude: ProviderConfig{
+		Claude: []AccountConfig{{ProviderConfig: ProviderConfig{
 			Enabled:        true,
 			Prompt:         ".",
 			Model:          "haiku",
 			ExtraArgs:      []string{},
 			ContinuePrompt: "continue",
-		},
-		Codex: ProviderConfig{
+		}}},
+		Codex: []AccountConfig{{ProviderConfig: ProviderConfig{
 			Enabled: true,
 			Prompt:  "ok",
 			// Empty means limitping picks the cheapest model in the Codex
@@ -99,9 +103,10 @@ func Default() Config {
 			// OpenAI retired gpt-5.4-mini.
 			Model:           "",
 			ReasoningEffort: "low",
+			ExtraArgs:       []string{},
 			ContinuePrompt:  "continue",
-		},
-		OpenCodeGo: ProviderConfig{
+		}}},
+		OpenCodeGo: []AccountConfig{{ProviderConfig: ProviderConfig{
 			// Opt-in: an existing install may have no opencode CLI or Go
 			// subscription, and status must not fail for it.
 			Enabled: false,
@@ -111,7 +116,7 @@ func Default() Config {
 			Model:          "opencode-go/deepseek-v4.1-flash",
 			ExtraArgs:      []string{},
 			ContinuePrompt: "continue",
-		},
+		}}},
 	}
 }
 
@@ -137,6 +142,22 @@ func Path() (string, error) {
 	return filepath.Join(dir, "config.toml"), nil
 }
 
+// rawConfig is the document's shape before per-account decoding: global keys
+// decode over the defaults, while each provider is kept as a primitive so its
+// entries can be decoded over a fresh copy of that kind's defaults.
+type rawConfig struct {
+	WeeklyThreshold float64  `toml:"weekly_threshold"`
+	ResetBuffer     Duration `toml:"reset_buffer"`
+	Notify          bool     `toml:"notify"`
+	UsageDisplay    string   `toml:"usage_display"`
+	AlignStart      string   `toml:"align_start"`
+	ActiveHours     Hours    `toml:"active_hours"`
+
+	Claude     toml.Primitive `toml:"claude"`
+	Codex      toml.Primitive `toml:"codex"`
+	OpenCodeGo toml.Primitive `toml:"opencode_go"`
+}
+
 // Load reads the config file, applying defaults for any missing fields. If the
 // file does not exist, the full default config is returned.
 func Load() (Config, error) {
@@ -145,35 +166,147 @@ func Load() (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return cfg, nil
-	} else if err != nil {
+	switch _, err := os.Stat(path); {
+	case errors.Is(err, os.ErrNotExist):
+		// No file: the built-in defaults are the config.
+	case err != nil:
 		return cfg, err
+	default:
+		if err := decodeFile(path, &cfg); err != nil {
+			return cfg, err
+		}
 	}
-	if _, err := toml.DecodeFile(path, &cfg); err != nil {
-		return cfg, fmt.Errorf("parsing %s: %w", path, err)
-	}
+	// One exit path for both sources: inherit global scheduling values, then
+	// validate the globals, the accounts, and finally what is on disk.
 	cfg.applyGlobal()
 	if err := cfg.validate(); err != nil {
+		return cfg, err
+	}
+	accounts, err := cfg.Accounts()
+	if err != nil {
+		return cfg, err
+	}
+	if err := checkAccountStores(accounts); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
 }
 
-// applyGlobal fills each provider's unset scheduling options from the
-// top-level values. A provider that sets its own value keeps it.
-func (c *Config) applyGlobal() {
-	apply := func(pc *ProviderConfig) {
-		if pc.AlignStart == "" {
-			pc.AlignStart = c.AlignStart
+func decodeFile(path string, cfg *Config) error {
+	raw := rawConfig{
+		WeeklyThreshold: cfg.WeeklyThreshold,
+		ResetBuffer:     cfg.ResetBuffer,
+		Notify:          cfg.Notify,
+		UsageDisplay:    cfg.UsageDisplay,
+		AlignStart:      cfg.AlignStart,
+		ActiveHours:     cfg.ActiveHours,
+	}
+	md, err := toml.DecodeFile(path, &raw)
+	if err != nil {
+		return fmt.Errorf("parsing %s: %w", path, err)
+	}
+	cfg.WeeklyThreshold = raw.WeeklyThreshold
+	cfg.ResetBuffer = raw.ResetBuffer
+	cfg.Notify = raw.Notify
+	cfg.UsageDisplay = raw.UsageDisplay
+	cfg.AlignStart = raw.AlignStart
+	cfg.ActiveHours = raw.ActiveHours
+
+	defaults := Default()
+	kinds := []struct {
+		tomlKey string
+		prim    toml.Primitive
+		def     ProviderConfig
+		target  *[]AccountConfig
+	}{
+		{"claude", raw.Claude, defaults.Claude[0].ProviderConfig, &cfg.Claude},
+		{"codex", raw.Codex, defaults.Codex[0].ProviderConfig, &cfg.Codex},
+		{"opencode_go", raw.OpenCodeGo, defaults.OpenCodeGo[0].ProviderConfig, &cfg.OpenCodeGo},
+	}
+	type pendingAccount struct {
+		tomlKey string
+		prims   []toml.Primitive
+		def     ProviderConfig
+		target  *[]AccountConfig
+	}
+	var pending []pendingAccount
+	// Detect legacy tables before decoding any entry, so a shape problem is
+	// reported as such rather than as a confusing field error elsewhere.
+	for _, k := range kinds {
+		if !md.IsDefined(k.tomlKey) {
+			// Omitted kinds keep their built-in singleton.
+			continue
 		}
-		if pc.ActiveHours.IsZero() {
-			pc.ActiveHours = c.ActiveHours
+		prims, err := accountEntryPrimitives(&md, path, k.tomlKey, k.prim)
+		if err != nil {
+			return err
+		}
+		pending = append(pending, pendingAccount{k.tomlKey, prims, k.def, k.target})
+	}
+	for _, k := range pending {
+		entries, err := decodeAccountEntries(&md, path, k.tomlKey, k.prims, k.def)
+		if err != nil {
+			return err
+		}
+		*k.target = entries
+	}
+	return nil
+}
+
+// accountEntryPrimitives checks that one provider value is an array of tables
+// and returns its per-entry primitives.
+func accountEntryPrimitives(md *toml.MetaData, path, tomlKey string, prim toml.Primitive) ([]toml.Primitive, error) {
+	var shape any
+	if err := md.PrimitiveDecode(prim, &shape); err != nil {
+		return nil, fmt.Errorf("parsing %s: %s must be an array of tables", path, tomlKey)
+	}
+	switch shape.(type) {
+	case map[string]any:
+		return nil, fmt.Errorf("parsing %s: [%s] is no longer supported; change it to [[%s]] and add name = \"default\" (set credential_dir if you used a custom CLI directory)",
+			path, tomlKey, tomlKey)
+	case []map[string]any, []any:
+		// An array of tables (written as [[kind]] or kind = [{...}]).
+	default:
+		return nil, fmt.Errorf("parsing %s: %s must be an array of tables", path, tomlKey)
+	}
+
+	var prims []toml.Primitive
+	if err := md.PrimitiveDecode(prim, &prims); err != nil {
+		return nil, fmt.Errorf("parsing %s: %s must be an array of tables", path, tomlKey)
+	}
+	return prims, nil
+}
+
+// decodeAccountEntries decodes an array of account tables over that kind's
+// built-in defaults.
+func decodeAccountEntries(md *toml.MetaData, path, tomlKey string, prims []toml.Primitive, def ProviderConfig) ([]AccountConfig, error) {
+	entries := make([]AccountConfig, len(prims))
+	for i, entryPrim := range prims {
+		entry := AccountConfig{ProviderConfig: cloneProviderConfig(def)}
+		if err := md.PrimitiveDecode(entryPrim, &entry); err != nil {
+			return nil, fmt.Errorf("parsing %s: %s[%d]: %w", path, tomlKey, i+1, err)
+		}
+		entries[i] = entry
+	}
+	return entries, nil
+}
+
+// applyGlobal fills each account's unset scheduling options from the
+// top-level values. An account that sets its own value keeps it.
+func (c *Config) applyGlobal() {
+	apply := func(entries []AccountConfig) {
+		for i := range entries {
+			if entries[i].AlignStart == "" {
+				entries[i].AlignStart = c.AlignStart
+			}
+			if entries[i].ActiveHours.IsZero() {
+				entries[i].ActiveHours = c.ActiveHours
+			}
 		}
 	}
-	apply(&c.Claude)
-	apply(&c.Codex)
-	apply(&c.OpenCodeGo)
+	apply(c.Claude)
+	apply(c.Codex)
+	apply(c.OpenCodeGo)
 }
 
 func (c Config) validate() error {
@@ -239,7 +372,13 @@ align_start = ""
 # active_hours empty, e.g. "07:00-22:00"; empty = around the clock.
 active_hours = ""
 
-[claude]
+# Claude Code logins. Each [[claude]] entry is one account; repeat the table for
+# more logins. A single entry may omit name (it becomes "default"); with two or
+# more, every entry needs a unique name and a credential_dir holding that
+# login's config directory (an absolute path).
+[[claude]]
+# name = "default"
+# credential_dir = "/home/you/.claude-work"
 enabled = true
 prompt = "."
 # Cheapest tier; triggering doesn't need a SOTA model and this avoids burning
@@ -264,7 +403,11 @@ continue_prompt = "continue"
 # "limitping redeem claude" does it manually. See "limitping help redeem".
 auto_redeem = false
 
-[codex]
+# Codex logins. Each [[codex]] entry is one account; see the Claude section for
+# name and credential_dir rules.
+[[codex]]
+# name = "default"
+# credential_dir = "/home/you/.codex-work"
 enabled = true
 prompt = "ok"
 # Model used to trigger a window. Empty = pick the cheapest one your plan
@@ -289,7 +432,12 @@ continue_prompt = "continue"
 # "limitping redeem" does it manually. See "limitping help redeem".
 auto_redeem = false
 
-[opencode_go]
+# OpenCode Go logins. Each [[opencode_go]] entry is one account; see the Claude
+# section for name and credential_dir rules. credential_dir is the account's
+# XDG_DATA_HOME.
+[[opencode_go]]
+# name = "default"
+# credential_dir = "/home/you/.local/share/opencode-work"
 # Opt-in: requires the opencode CLI signed in to an OpenCode Console workspace
 # with a Go, Go Plus or Go Teams subscription.
 enabled = false

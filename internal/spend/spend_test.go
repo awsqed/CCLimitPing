@@ -17,12 +17,11 @@ func TestForPricesEachModelAndRanksThem(t *testing.T) {
 		claudeLine(now, "msg_1", "req_1", "priced-model", 1000, 0, 0, 100),
 		claudeLine(now, "msg_2", "req_2", "unpriced-model", 10, 0, 0, 1),
 	})
-	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 	stubPrices(t, map[string]pricing.Price{
 		"priced-model": {InputPerToken: 1e-5, OutputPerToken: 1e-4},
 	})
 
-	s, err := Summarize(context.Background(), "claude", now)
+	s, err := Summarize(context.Background(), "claude", dir, now)
 	if err != nil {
 		t.Fatalf("Summarize() error = %v", err)
 	}
@@ -56,10 +55,9 @@ func TestSummarizeBucketsByCalendarDayWeekAndMonth(t *testing.T) {
 		claudeLine(time.Date(2026, 8, 31, 9, 0, 0, 0, time.Local), "m3", "r3", "priced-model", 100, 0, 0, 0),
 		claudeLine(time.Date(2026, 8, 30, 23, 0, 0, 0, time.Local), "m4", "r4", "priced-model", 1000, 0, 0, 0),
 	})
-	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 	stubPrices(t, map[string]pricing.Price{"priced-model": {InputPerToken: 1}})
 
-	s, err := Summarize(context.Background(), "claude", at)
+	s, err := Summarize(context.Background(), "claude", dir, at)
 	if err != nil {
 		t.Fatalf("Summarize() error = %v", err)
 	}
@@ -91,14 +89,13 @@ func TestSummarizePricesEachRequestAgainstTheLongContextTier(t *testing.T) {
 		// ...and one long one.
 		claudeLine(now, "m3", "r3", "tiered-model", 250, 0, 0, 0),
 	})
-	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 	stubPrices(t, map[string]pricing.Price{"tiered-model": {
 		InputPerToken:    1,
 		LongContext:      &pricing.Price{InputPerToken: 2},
 		LongContextAbove: 200,
 	}})
 
-	s, err := Summarize(context.Background(), "claude", now)
+	s, err := Summarize(context.Background(), "claude", dir, now)
 	if err != nil {
 		t.Fatalf("Summarize() error = %v", err)
 	}
@@ -108,7 +105,7 @@ func TestSummarizePricesEachRequestAgainstTheLongContextTier(t *testing.T) {
 }
 
 func TestSummarizeIgnoresAnUnknownProvider(t *testing.T) {
-	s, err := Summarize(context.Background(), "gemini", time.Now())
+	s, err := Summarize(context.Background(), "gemini", "", time.Now())
 	if err != nil {
 		t.Fatalf("Summarize() error = %v", err)
 	}

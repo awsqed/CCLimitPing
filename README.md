@@ -25,14 +25,22 @@ official provider CLI right after rollover. Run it once, keep `watch` in the
 foreground, or start a detached `bg` watcher that keeps your window chain alive
 after the terminal closes.
 
+Each provider kind can hold several logins. Every account has an ID such as
+`claude:work`, and every command takes one, so several subscriptions can be
+watched side by side. A single login is still just `claude:default` (or
+`codex:default`), and it needs no configuration beyond the login itself.
+
 ```
-claude  ✓ pinged (6.6s)
-codex   ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
+claude:default ✓ pinged (6.6s)
+codex:default ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
 ```
 
 ## Highlights
 
 - Keeps 5h windows continuous by pinging as soon as a reset is safely available.
+- Runs several logins of the same provider side by side: each `[[claude]]` /
+  `[[codex]]` / `[[opencode_go]]` entry is an account with its own credential
+  directory, ID (`claude:work`), usage, state, hooks and watch lock.
 - Runs the way you do: one-shot `ping`, foreground `watch`, or detached
   `bg start` with `bg status`, `bg logs -f`, and `bg stop`.
 - Shows 5h and weekly usage, reset countdowns, and background watcher state from
@@ -44,7 +52,7 @@ codex   ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
   logged-in credentials.
 - Detects active Claude/Codex turns via CLI hooks, so a ping never interrupts a
   session that is already about to start the window itself.
-- Auto-resumes parked tasks: `limitping continue <provider>` proxies the
+- Auto-resumes parked tasks: `limitping continue <selector>` proxies the
   official CLI and types your continue message the moment the 5h limit
   recovers, so an overnight task doesn't sit at the limit until morning.
 - Spends reset credits before they lapse — Codex reset credits and Claude reset
@@ -83,6 +91,9 @@ provider quota: `limitping ping --dry-run`, `limitping watch --dry-run`, or
 | **Codex** | `…/backend-api/wham/usage` | `codex exec --ephemeral` | OAuth (`~/.codex/auth.json`) |
 | **OpenCode Go** | `opencode --standalone api experimental.usage.limits` | `opencode --standalone run` | opencode CLI login (`opencode auth login`) |
 
+Each row is a provider kind. Every configured account of that kind reads and
+triggers through its own login, selected by `credential_dir`.
+
 ## How it works
 
 Two cleanly separated jobs:
@@ -96,16 +107,16 @@ When `watch` sees a 5h window has reset, it first checks whether a Claude/Codex
 session is actively mid-turn. If one is, `limitping` waits and re-reads usage
 instead of sending its own ping, because that session's next model request will
 start the new window naturally. This check relies on the
-[CLI hooks](#active-session-detection-hooks) (installed automatically by the
-install script). Without them, Claude Code's own session list
-(`claude agents --json`) answers for Claude, and Codex's own session log
-(a rollout under `~/.codex/sessions` whose last turn is still open) answers
-for Codex.
+[CLI hooks](#active-session-detection-hooks) (installed by the install script
+for the native logins). Without them, Claude reports no active task, and
+Codex's own session log (a rollout under that account's `sessions/` directory
+whose last turn is still open) answers for Codex.
 
 - **Claude**: reads `GET https://api.anthropic.com/api/oauth/usage` using the
-  OAuth token from the macOS Keychain (`Claude Code-credentials`) or
-  `~/.claude/.credentials.json` — or wherever `CLAUDE_CONFIG_DIR` points, as
-  Claude Code itself does. Triggering uses a TTY-backed interactive
+  OAuth token from the account's store: the macOS Keychain
+  (`Claude Code-credentials`, or a path-hashed item for an explicit directory)
+  or `<credential_dir>/.credentials.json` (`~/.claude` by default). Triggering
+  uses a TTY-backed interactive
   `claude "<prompt>"` session, so it continues to start the Claude
   subscription-backed window after the headless print command moves to Agent
   SDK/API credits. The ping is kept as bare as the interactive CLI allows: it
@@ -123,7 +134,8 @@ for Codex.
   distinguish a real endpoint throttle from Claude Code subscription access
   being disabled.
 - **Codex**: reads `GET https://chatgpt.com/backend-api/wham/usage` using the
-  OAuth token from `~/.codex/auth.json`. Triggering runs
+  OAuth token from the account's `auth.json` under its `CODEX_HOME`
+  (`~/.codex` by default). Triggering runs
   `codex exec --ephemeral --json "<prompt>"`. `--ephemeral` is the reason the
   ping is headless: the interactive CLI cannot skip persisting a session, so
   every ping used to leave an "ok" conversation behind in `codex resume` and in
@@ -143,9 +155,11 @@ for Codex.
   ping gets a private project and config with every tool denied, so the user's
   AGENTS.md cannot turn a one-request ping into a tool loop. Any paid Go model
   starts a window — the default is one with a large monthly allowance so a ping
-  does not eat a scarce model's cap. Enable it with `[opencode_go] enabled =
-  true` after `opencode auth login`; it is off by default because the CLI and
-  subscription are optional.
+  does not eat a scarce model's cap. Enable it with `enabled = true` on an
+  `[[opencode_go]]` entry after `opencode auth login`; it is off by default
+  because the CLI and subscription are optional. Only the native login (a
+  singleton entry with no `credential_dir`) works for now: explicit OpenCode Go
+  credential directories are disabled until CLI login isolation is verified.
 
 Claude/Codex tokens are reused from the official tools (no separate login) and
 refreshed on 401. OpenCode Go likewise reuses the credentials stored by the
@@ -228,37 +242,52 @@ go install github.com/wavever/CCLimitPing/cmd/limitping@latest
 go build -o bin/limitping ./cmd/limitping
 ```
 
-Each provider you enable needs its own credentials: the `claude` / `codex` /
-`opencode` CLIs logged in.
+Each account reads its own CLI login: the directory its `credential_dir` names,
+or the native `~/.claude` / `~/.codex` login when it has none. Log in once per
+account with that directory:
+
+```sh
+CLAUDE_CONFIG_DIR=/path/to/claude-work claude
+CODEX_HOME=/path/to/codex-work codex login
+XDG_DATA_HOME=/path/to/opencode-work opencode auth login  # explicit dirs disabled for now
+```
+
+limitping itself never reads `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
+`XDG_DATA_HOME`: those only tell the CLI where to log in. The configured
+`credential_dir` is what every command uses. (Explicit OpenCode directories are
+currently rejected until login isolation is verified — see
+[account limits](#account-limits).)
 
 ## Usage
 
 ```sh
 limitping config init          # write ~/.config/limitping/config.toml
 limitping status               # 5h/weekly % + reset countdowns + today/week/month tokens (alias: s)
-limitping status --json        # machine-readable JSON for each provider
+limitping status --provider claude:work  # one account
+limitping status --json        # machine-readable JSON for each account
 limitping status -v            # also print the per-model breakdown and raw JSON
-limitping ping                 # trigger all enabled providers now (alias: p)
-limitping ping claude          # Claude only
-limitping ping codex           # Codex only
+limitping ping                 # trigger all enabled accounts now (alias: p)
+limitping ping claude          # every Claude account
+limitping ping claude:work     # one account
 limitping ping --dry-run       # show the commands without sending
 limitping watch                # foreground daemon: ping each window at reset (alias: w)
-limitping watch claude         # watch only one provider (claude|codex|opencode-go)
+limitping watch claude         # watch every Claude account (claude|codex|opencode-go)
+limitping watch codex:work     # watch one account
 limitping watch --live         # optional live heartbeat/status line
 limitping watch --dry-run      # log when pings would fire, without sending
 limitping schedule codex --at 05:00 --at 13:00  # ping at daily local times
 limitping schedule --every 5h  # ping on a fixed interval instead of reset time
 limitping redeem --dry-run     # show which reset credit / reset card would be spent
-limitping redeem claude        # spend a Claude reset card now (irreversible; claude|codex;
+limitping redeem claude:work   # spend a Claude reset card now (irreversible; claude|codex;
                                # refuses while the windows are under half used — --force)
-limitping continue codex       # proxy the CLI; auto-resume the task on 5h recovery
-limitping continue codex --yolo             # flags after the provider pass through
-limitping continue claude --dangerously-skip-permissions
+limitping continue codex:work  # proxy the CLI; auto-resume the task on 5h recovery
+limitping continue codex:work --yolo        # flags after the selector pass through
+limitping continue claude:default --dangerously-skip-permissions
 limitping bg start             # run watch in the background, freeing the terminal
 limitping bg status            # running? + usage + the next planned ping (alias: limitping bg)
 limitping bg logs -f           # follow the background watcher's log
 limitping bg stop              # stop the background watcher
-limitping hooks install        # install active-session detection hooks (claude|codex|all)
+limitping hooks install        # install active-session detection hooks for every account
 limitping hooks uninstall      # remove those hooks
 limitping hooks status         # check they are installed, current and (Codex) trusted
 limitping version              # print the version (aliases: v, ver)
@@ -268,6 +297,37 @@ limitping uninstall            # remove limitping plus config/cache (aliases: rm
 
 Short aliases are also available for config commands: `limitping c i` for
 `config init` and `limitping c p` for `config path`.
+
+### Accounts and selectors
+
+A provider *kind* is `claude`, `codex` or `opencode-go`. Each configured login
+is an account with the ID `kind:name` (`claude:work`, `codex:default`,
+`opencode-go:personal`). `opencode_go` is the TOML key only; commands, IDs and
+state paths use `opencode-go`.
+
+Every command that acts on accounts takes one selector, either positionally or
+as `--provider`:
+
+| Selector | Meaning |
+|---|---|
+| omitted or `all` | every enabled account |
+| `claude` | every configured Claude account, disabled ones included |
+| `claude:work` | exactly that account, even if disabled |
+
+`status` accepts no positional selector, so use `--provider` there. The other
+commands take either form; passing both, or an empty `--provider`, is an
+error. There are no comma lists and no case folding. `all` is reserved only as
+a whole selector, so `claude:all` is an ordinary account name.
+
+Text output, errors, ping lines and schedule announcements name the full ID, so
+`status` starts each block with `claude:default` rather than `claude`.
+
+`redeem` selects Claude/Codex accounts only and spends at most one reset per
+run. With no selector it considers every enabled Claude/Codex account; if more
+than one of them holds a redeemable credit it lists the IDs and asks you to name
+one (`--force` does not bypass that). `continue` selects exactly one Claude/Codex
+account: a bare kind works only when that kind has a single configured entry,
+otherwise name `kind:name`; `all` is rejected.
 
 ### Command aliases
 
@@ -302,10 +362,10 @@ Codex ping reports the turn's tokens and an equivalent API cost, read from
 machine-readable per-ping usage, so it shows elapsed time only:
 
 ```
-claude  → claude --model haiku --session-id 6f1c2a9e-4b7d-4e2a-9c31-0d5e8f7a1b23 --settings "{\"disableAllHooks\":true,\"promptSuggestionEnabled\":false}" --strict-mcp-config --tools "" -- .
-claude  ✓ pinged (6.6s)
-codex   → codex exec --ephemeral --json --skip-git-repo-check --disable hooks --sandbox read-only -c model_reasoning_effort=low -m gpt-5.6-luna ok
-codex   ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
+claude:default → claude --model haiku --session-id 6f1c2a9e-4b7d-4e2a-9c31-0d5e8f7a1b23 --settings "{\"disableAllHooks\":true,\"promptSuggestionEnabled\":false}" --strict-mcp-config --tools "" -- .
+claude:default ✓ pinged (6.6s)
+codex:default → codex exec --ephemeral --json --skip-git-repo-check --disable hooks --sandbox read-only -c model_reasoning_effort=low -m gpt-5.6-luna ok
+codex:default ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
 ```
 
 `ping` and the `watch` log always name the model. In the rare case limitping
@@ -314,7 +374,7 @@ Codex CLI chooses instead, and the model is reported alongside the command so
 you still see what the ping spent quota on:
 
 ```
-codex   → codex exec --ephemeral --json … -c model_reasoning_effort=low ok  (model: gpt-5.6-sol)
+codex:default → codex exec --ephemeral --json … -c model_reasoning_effort=low ok  (model: gpt-5.6-sol)
 ```
 
 A ping ends by printing the same window view `status` gives, for the providers
@@ -326,14 +386,14 @@ new state to report.
 Example `status`:
 
 ```
-claude
+claude:default
   5h     [█████░░░░░]  51.0% used      resets in 3h14m    (Sun 00:10 UTC+8)
   weekly [█████░░░░░]  54.0% used      resets in 7h04m    (Sun 04:00 UTC+8)
   today  55.0M tokens  ≈ $41.03
   week   310.4M tokens  ≈ $198.72
   month  1.02B tokens  ≈ $684.15
 
-codex (plus)
+codex:default (plus)
   5h     [██░░░░░░░░]  24.0% used      resets in 3h15m    (Sun 00:11 UTC+8)
   weekly [████░░░░░░]  37.0% used      resets in 111h57m  (Thu 12:53 UTC+8)
   today  20.5M tokens  ≈ $10.06
@@ -342,6 +402,8 @@ codex (plus)
   reset credits 1 reset available
     - available, granted Jun 17 17:38, expires Jul 17 17:38 UTC+8 (in 24d6h)
 ```
+
+Each block is labelled with the account's full ID.
 
 Text status defaults to **used** percentage. Set `usage_display = "remaining"` if
 you prefer the same mental model as Codex's "Usage remaining" UI.
@@ -354,8 +416,9 @@ the 1st of the month, and what that would have cost at published API rates —
 the value a subscription is returning. These are calendar periods, not the
 provider's rolling 5h/weekly windows. The usage endpoints
 only ever report percentages, so the tokens are totalled from the transcripts
-the CLIs already write to disk (`~/.claude/projects`, `~/.codex/sessions` —
-honoring `$CLAUDE_CONFIG_DIR` / `$CODEX_HOME`), the same source ccusage and
+the CLIs already write to disk (`projects/` under each Claude account's
+credential directory, `sessions/` under each Codex account's) — never from an
+ambient `$CLAUDE_CONFIG_DIR` or `$CODEX_HOME` — the same source ccusage and
 CodexBar read, and priced with the [LiteLLM](https://github.com/BerriAI/litellm)
 dataset limitping already caches for `ping`. Nothing is uploaded: the scan is
 local, read-only, and runs alongside the usage fetch; one pass over the month's
@@ -389,11 +452,13 @@ count.
 The lines are omitted entirely for a provider whose CLI has never run on this
 machine — silence there is honest, where `0 tokens` would claim a quiet month.
 
-`status --json` returns the same data as a JSON array (one object per provider),
-for scripts and dashboards. Progress chatter is suppressed so stdout stays a
-single valid document; a provider that fails to read becomes
-`{"provider": "...", "error": "..."}` and the command exits non-zero. Add `-v`
-to embed each provider's raw response under `raw`.
+`status --json` returns the same data as a JSON array (one object per account),
+for scripts and dashboards. Each object carries `provider` (the kind), `account`
+(the name) and `id` (`kind:name`). Progress chatter is suppressed so stdout
+stays a single valid document; an account that fails to read becomes
+`{"provider": "...", "account": "...", "id": "...", "error": "..."}` and the
+command exits non-zero. Add `-v` to embed each account's raw response under
+`raw`.
 
 `today`, `week` and `month` are omitted for a provider with no local transcripts
 at all. When present, each carries `start` (the period's first local day; `today`
@@ -420,6 +485,8 @@ away, so a reset time is only ever shown for a window that is really running.
 [
   {
     "provider": "codex",
+    "account": "default",
+    "id": "codex:default",
     "plan": "plus",
     "five_hour": {
       "used_percent": 24,
@@ -506,10 +573,13 @@ weekly_threshold = 0.99   # skip pinging when weekly usage >= this (0..1), until
 reset_buffer     = "10s"  # wait this long after a reset before pinging (ensures rollover)
 notify           = true   # macOS notifications on ping/skip/failure
 usage_display    = "used" # text status: "used" or "remaining"
-align_start      = ""     # global RFC3339 anchor; applied to providers that leave theirs empty
-active_hours     = ""     # global local-time range; applied to providers that leave theirs empty
+align_start      = ""     # global RFC3339 anchor; applied to accounts that leave theirs empty
+active_hours     = ""     # global local-time range; applied to accounts that leave theirs empty
 
-[claude]
+# One table per login. Repeat the table for more accounts of the same kind.
+[[claude]]
+# name = "default"                          # optional while this kind has one entry
+# credential_dir = "/home/you/.claude-work" # absolute; empty = the native ~/.claude login
 enabled    = true
 prompt     = "."
 model      = "haiku"      # cheapest tier; triggering doesn't need a SOTA model
@@ -517,8 +587,11 @@ extra_args = []           # extra Claude CLI args; print/headless-only flags are
 align_start = ""          # optional RFC3339 anchor for the first window; empty = inherit global
 active_hours = ""         # only ping inside e.g. "07:00-22:00" (local time); empty = inherit global
 continue_prompt = "continue"  # message `continue` injects on 5h recovery; empty = "continue"
+auto_redeem = false       # let watch/continue spend a reset card that is about to lapse
 
-[codex]
+[[codex]]
+# name = "default"
+# credential_dir = "/home/you/.codex-work"  # empty = the native ~/.codex login
 enabled          = true
 prompt           = "ok"
 model            = ""     # empty = pick the cheapest model your plan offers
@@ -527,8 +600,11 @@ extra_args       = []     # extra Codex CLI args; exec-only flags such as --json
 align_start      = ""
 active_hours     = ""     # only ping inside e.g. "07:00-22:00"; empty = inherit global
 continue_prompt  = "continue"  # message `continue` injects on 5h recovery; empty = "continue"
+auto_redeem      = false  # let watch/continue spend a reset credit that is about to lapse
 
-[opencode_go]
+[[opencode_go]]
+# name = "default"
+# credential_dir = ""     # must stay empty for now: explicit directories are disabled
 enabled     = false        # opt-in: needs the opencode CLI signed in to a Go workspace
 prompt      = "Do not perform any work. Reply with exactly: OK"
 model       = "opencode-go/deepseek-v4.1-flash"  # any paid Go model starts a window
@@ -548,18 +624,118 @@ Top-level keys:
   pinging, so the window has definitely rolled over.
 - **`usage_display`** — whether text `status` / `bg status` renders each window
   as used percentage or remaining percentage.
-- **`align_start`** (global and per provider) — pin the phase of your windows:
+- **`align_start`** (global and per account) — pin the phase of your windows:
   set to a future RFC3339 time to delay the very first ping until then;
   afterwards windows chain automatically every ~5h. The top-level value is the
-  fallback for every provider that leaves its own `align_start` empty.
-- **`active_hours`** (global and per provider) — only start windows inside this
+  fallback for every account that leaves its own `align_start` empty.
+- **`active_hours`** (global and per account) — only start windows inside this
   local-time range, e.g. `"07:00-22:00"` (start inclusive, end exclusive).
   Outside it, `watch` / `bg` wait for the next start instead of pinging, so a
   17:00 window runs to 22:00 and the next ping happens at 07:00 the following
-  morning. The top-level value is the fallback for every provider that leaves
+  morning. The top-level value is the fallback for every account that leaves
   its own `active_hours` empty; empty everywhere allows pings around the clock.
   Use the local timezone, e.g. `TZ=Asia/Ho_Chi_Minh`. `align_start` and
   `active_hours` can be combined.
+
+### Accounts
+
+Each `[[claude]]`, `[[codex]]` and `[[opencode_go]]` table is one login. A
+single entry may omit `name`, which becomes `default` — so the sample above is
+`claude:default`, `codex:default` and `opencode-go:default`. With two or more
+entries of a kind, every entry needs a unique `name` and an absolute
+`credential_dir`; names are lowercase letters, digits, `_` and `-`, start with
+a letter or digit, and are at most 32 characters.
+
+`credential_dir` is the login's own CLI directory, e.g. `~/.claude-work`
+(Claude), `~/.codex-work` (Codex) or `~/.local/share/opencode-work` (OpenCode
+Go's `XDG_DATA_HOME`). It must be unique per kind after cleaning: two entries
+may not resolve to the same directory, and two accounts of a kind may not share
+a credential or hook file through a symlink. A directory that does not exist
+yet is accepted. Leave it empty on a single entry to use that kind's native
+login (`~/.claude` / `~/.codex`; OpenCode Go's inherited data directory).
+
+Every entry starts from its kind's built-in defaults, listed above: adding a
+second Claude account does not copy settings from the first, and disabled
+entries are still validated. Only the global `align_start` and `active_hours`
+are inherited, by any account that leaves its own value empty; no other field
+inherits from a sibling. An omitted `[[kind]]` table keeps the built-in single
+entry (`claude` and `codex` enabled, `opencode_go` disabled).
+
+To create the logins, point the CLI at the same directory at login time; the
+three commands are under [Install](#install).
+
+On macOS, leave `credential_dir` empty for a login made by plain `claude` /
+`codex`: Claude's default Keychain item (`Claude Code-credentials`) belongs to
+the native store. An explicit directory uses a Keychain service derived from
+that path, and limitping never falls back to the default service for it; the
+plaintext `.credentials.json` fallback is read only from the selected
+directory. Changing `credential_dir` after logging in points limitping at a
+different store, so log in there first.
+
+### Account limits
+
+- **OpenCode Go explicit directories are disabled for now.** Only the native
+  singleton login works; selecting an account with a `credential_dir` fails
+  with `<id>: explicit OpenCode Go credential directories are disabled until
+  CLI login isolation is verified`.
+- **Claude Code's `CLAUDE_CONFIG_DIR` does not isolate keyless Console
+  sign-ins.** Anthropic keeps those credentials outside the config directory,
+  so two such logins cannot be separated by `credential_dir`; keyless Console
+  accounts are not supported for multi-account use.
+- **Claude active-session detection requires hooks.** For every Claude account,
+  `watch` learns about an in-flight turn only from that account's hooks. With no
+  hooks installed it has no active-task signal and may ping while you work;
+  Claude Code's own session list is not consulted.
+- **Old single-login state is ignored.** Nudge and activity files from earlier
+  releases are not read, renamed or deleted.
+- **Keep each account on its subscription login.** Do not route a configured
+  account to an API-key or alternate backend through `extra_args` or the CLI's
+  settings: limitping assumes the account's subscription and will read the
+  wrong usage or spend the wrong quota.
+- **One account acts per command.** `continue` proxies exactly one account, and
+  `redeem` spends at most one reset per run (see
+  [Accounts and selectors](#accounts-and-selectors)).
+
+### Migrating from a single-login config
+
+The old `[claude]` / `[codex]` / `[opencode_go]` tables are rejected rather
+than guessed at:
+
+```
+parsing <path>: [claude] is no longer supported; change it to [[claude]] and add name = "default" (set credential_dir if you used a custom CLI directory)
+```
+
+To migrate:
+
+1. Stop every watcher: `limitping bg stop`, and Ctrl-C any foreground `watch`.
+   A watcher left from the old release owns no account locks, so it will keep
+   pinging alongside the new one.
+2. Make each provider header an array: `[claude]` becomes `[[claude]]`, and so
+   on. A single account may omit `name` (it becomes `default`) but the config
+   is clearer with `name = "default"` written out.
+3. If the login lived in a directory selected by `CLAUDE_CONFIG_DIR`,
+   `CODEX_HOME` or `XDG_DATA_HOME`, set `credential_dir` to that exact path.
+   Those environment variables are no longer read when limitping runs.
+   (OpenCode Go cannot use an explicit directory yet; keep its singleton
+   native login.)
+4. Check the result with `limitping status`; each block is labelled with its
+   new ID (`claude:default`, ...).
+5. Reinstall hooks with `limitping hooks install`, which replaces the old
+   bare-kind entries with per-account ones in each configured account.
+6. Old `nudge/<kind>` and `activity/<kind>` state can be discarded: the new
+   release ignores it.
+
+Do **not** discard unresolved reset claims and redeem them again. The new
+release reads `reset-claims/<kind>/acct-<name>/claims.json`; the old
+`reset-claims/<kind>.json` is ignored, and redeeming without it can spend a
+second reset. Keep `auto_redeem` and manual `limitping redeem` off until the
+claim is reconciled, or — with every client that used that login stopped — move
+`reset-claims/<kind>.json` to `reset-claims/<kind>/acct-<name>/claims.json` for
+the same login only.
+
+Renaming an account starts a new state namespace (activity, claims, nudge,
+continue log, watch lock), so do it while nothing is in flight; an unresolved
+claim does not follow the new name.
 
 ### Why a cheap model
 
@@ -579,34 +755,44 @@ your budget:
 Claude/Codex don't expose per-model prices at runtime (Anthropic's local
 cost cache is empty; Codex's model cache has no price field), so the cheapest
 model is a sensible default rather than a live price lookup. Override `model`
-per provider if you prefer.
+per account if you prefer.
 
 ### Active-session detection (hooks)
 
 At a window reset, `watch` avoids pinging while you're actively working — that
-turn would start the next window on its own. This relies on **CLI hooks**, which
-the install script sets up for you. If they aren't installed, Claude falls back
-to Claude Code's own session list (`claude agents --json`, which marks a session
-`busy` mid-turn), and Codex to its own session log: a rollout under
-`~/.codex/sessions` written in the last 10 minutes whose last `task_started` has
-no `task_complete` or `turn_aborted` after it. `limitping` never guesses from
-the process list.
+turn would start the next window on its own. For **Claude**, this relies
+entirely on **CLI hooks**: with none installed, limitping has no active-task
+signal for that account and may ping mid-turn. **Codex** also falls back to its
+own session log: a rollout under that account's `sessions/` directory written
+in the last 10 minutes whose last `task_started` has no `task_complete` or
+`turn_aborted` after it. `limitping` never guesses from the process list.
 
-The install script runs this automatically; to (re)install manually:
+Hooks are per account. With no selector, `hooks install` / `uninstall` /
+`status` act on every configured Claude and Codex account, disabled ones
+included; a bare kind selects all accounts of that kind, and `kind:name`
+selects one:
 
 ```sh
-limitping hooks install        # both providers (or: limitping hooks install claude)
+limitping hooks install              # every configured Claude/Codex account
+limitping hooks install codex:work   # one account
+limitping hooks install claude       # every Claude account
 ```
 
-This registers limitping's hooks in `~/.claude/settings.json` and
-`~/.codex/hooks.json` (or under `CLAUDE_CONFIG_DIR` / `CODEX_HOME`; your existing
-settings are preserved; a `.bak` backup is written). The hooks invoke the hidden
-`limitping hook <provider>` command on `UserPromptSubmit` / `PreToolUse` /
-`PostToolUse` / `Stop` / `SessionEnd`, plus the events that end a turn without
-`Stop` — Claude's `StopFailure` (an API error such as a usage limit ended it)
-and Codex's `Interrupt` — to record whether a session is mid-turn under
-`~/.config/limitping/activity/`. `limitping upgrade` re-registers them, so a
-release that relies on a new event picks it up.
+For each account, limitping's handlers are registered in that login's own
+`settings.json` (Claude) or `hooks.json` (Codex) inside its `credential_dir` —
+`~/.claude` / `~/.codex` for the native store. Your existing settings are
+preserved, a `.bak` backup is written, and only limitping's own handlers are
+replaced or removed. The hooks invoke the hidden `limitping hook <kind:name>`
+command on `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` /
+`SessionEnd`, plus the events that end a turn without `Stop` — Claude's
+`StopFailure` (an API error such as a usage limit ended it) and Codex's
+`Interrupt` — to record whether that account has a session mid-turn under
+`~/.config/limitping/activity/<kind>/acct-<name>/`. `limitping upgrade`
+re-registers them, so a release that relies on a new event picks it up. The
+install script only runs its hook step when the native `~/.claude` / `~/.codex`
+directory exists, but it then registers hooks for every configured account of
+that kind; run `limitping hooks install` if you skipped that or added accounts
+later.
 
 ```sh
 limitping hooks status         # installed? current? (Codex) trusted?
@@ -618,10 +804,11 @@ current release.
 > [!NOTE]
 > Claude Code loads its hooks automatically — nothing to do there. **Codex**
 > gates custom command hooks behind a one-time trust step: run `/hooks` inside
-> Codex once to enable them (and again for hooks a newer release adds;
-> `limitping hooks status` lists any Codex does not trust yet). Remove
-> everything later with `limitping hooks uninstall` (also done automatically by
-> `limitping uninstall`).
+> Codex once for each Codex account to enable them (and again for hooks a newer
+> release adds; `limitping hooks status` lists any Codex account that has not
+> trusted them yet). Remove everything later with
+> `limitping hooks uninstall` (also done automatically by `limitping
+> uninstall`).
 
 ## Scheduled pings
 
@@ -652,12 +839,31 @@ limitping bg stop           # stop it
 ```
 
 `watch` defaults to low-power log output. Add `--live` if you want a foreground
-heartbeat/status line. `bg start` takes the same optional `[provider]` argument
-and `--dry-run` flag as `watch`. Only one watcher (foreground or background) runs
-at a time, and background output is written to
+heartbeat/status line. `bg start` takes the same optional selector and
+`--dry-run` flag as `watch`, and background output is written to
 `~/.config/limitping/bg.log` (honors `$XDG_CONFIG_HOME`). The process detaches
 into its own session, so it survives the shell closing — but it does **not**
 restart on reboot.
+
+Watching is guarded per account, not by a single global lock: a foreground
+`watch` and a `bg` watcher can run side by side as long as their selected
+accounts do not overlap. A second watcher for the same account is refused with
+that account's ID, the owner's PID and start time, and `--dry-run` takes the
+same locks. The lock lives at `<config dir>/<kind>/acct-<name>/watch.lock`; it is
+an OS lock that is never unlinked (the JSON inside is only a diagnostic), and a
+selection takes every account's lock or none. `ping`, `schedule`, `continue` and
+`redeem` take no watch lock.
+
+`bg` itself is one managed job per config directory: `bg start` refuses while
+another background watcher is running, so stop that one first. `bg.json` records
+the resolved account IDs and each one's credential store. `bg status` reports
+those recorded IDs; an account removed from the config is marked
+`<id>: removed from config`, and an account whose `credential_dir` changed is
+marked `<id>: credential store changed; restart background watch` (its usage
+and next ping are skipped until then). A `bg.json` written by an older release
+has only a selector: `bg status` shows that selector and the job can still be
+stopped. `bg stop` waits up to 5 seconds for the process to exit, then reports
+`background watch pid <pid> did not exit within 5s; state retained`.
 
 For **start-at-login** on macOS, use a `launchd` agent instead. Create
 `~/Library/LaunchAgents/com.limitping.watch.plist`:
@@ -688,20 +894,22 @@ launchctl load ~/Library/LaunchAgents/com.limitping.watch.plist
 ## Auto-continue a parked task
 
 `watch` and `bg` keep your window chain warm, but they don't resume a task that
-has already stalled at the 5h limit. `limitping continue <provider>` does: it
+has already stalled at the 5h limit. `limitping continue <selector>` does: it
 launches the provider's real interactive CLI through a PTY and passes your
 terminal straight through, so you drive Codex / Claude Code exactly as usual.
 In the background it polls usage and, the moment the 5h limit recovers after
 being hit, types your continue message into the session so a long task resumes
-itself instead of sitting parked until you come back.
+itself instead of sitting parked until you come back. It needs exactly one
+Claude or Codex account: a bare kind works only when that kind has a single
+entry, otherwise name the account (`continue codex:work`); `all` is rejected.
 
 ```sh
 limitping continue codex                       # drive Codex as usual; auto-resume on recovery
-limitping continue codex --yolo                # flags after the provider pass through verbatim
-limitping continue claude --dangerously-skip-permissions
+limitping continue codex:work --yolo           # flags after the selector pass through verbatim
+limitping continue claude:default --dangerously-skip-permissions
 ```
 
-- The resume message is each provider's `continue_prompt` in config (default
+- The resume message is the account's `continue_prompt` in config (default
   `"continue"`; set it to e.g. `"继续任务"`). Quit from inside the CLI to exit.
 - It only injects on a genuine recovery edge: the 5h window was maxed (or the
   endpoint reported `limit_reached`, or the CLI printed a limit message) and has
@@ -713,8 +921,12 @@ limitping continue claude --dangerously-skip-permissions
   defers to it: at recovery it waits up to 90 seconds for Claude Code to announce
   the resume or start the turn, and only types the message when it didn't — so
   the task is never continued twice, and older Claude Code still gets resumed.
-- A diagnostic timeline is written to `~/.config/limitping/continue.log`
-  (rotated to `continue.log.1` past 1 MB).
+  For an account with an explicit `credential_dir`, only those proxied
+  resumed/declined signals are used; for the native store limitping may also
+  ask `claude agents --json` and matches the exact child PID.
+- A diagnostic timeline is written per account to
+  `~/.config/limitping/continue/<kind>/acct-<name>/continue.log` (rotated to
+  `continue.log.1` past 1 MB).
 - Unix only for now (needs a PTY); on Windows the command reports that it's
   unsupported.
 
@@ -735,7 +947,7 @@ limitping continue claude --dangerously-skip-permissions
 
 ```
 cmd/limitping            CLI entry
-internal/config          TOML config
+internal/config          TOML config (provider account arrays)
 internal/usage           normalized usage model
 internal/auth            Claude (Keychain) + Codex (auth.json) tokens
 internal/provider        per-provider ReadUsage (endpoint) + Trigger (CLI)

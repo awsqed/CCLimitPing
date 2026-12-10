@@ -39,7 +39,7 @@ func fakeCodexHome(t *testing.T) {
 func fakeCodexAppServer(t *testing.T, fn func(method string, params any) (json.RawMessage, error)) {
 	t.Helper()
 	old := codexAppServerCall
-	codexAppServerCall = func(_ context.Context, method string, params any) (json.RawMessage, error) {
+	codexAppServerCall = func(_ context.Context, _ string, method string, params any) (json.RawMessage, error) {
 		return fn(method, params)
 	}
 	t.Cleanup(func() { codexAppServerCall = old })
@@ -102,7 +102,7 @@ func TestCodexReadUsageSendsCompatibleHeaders(t *testing.T) {
 		}, nil
 	})}
 
-	u, err := NewCodex(config.ProviderConfig{}).ReadUsage(context.Background())
+	u, err := NewCodex(testCodexAccount(config.ProviderConfig{})).ReadUsage(context.Background())
 	if err != nil {
 		t.Fatalf("ReadUsage: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestCodexReadUsageWeeklyOnlyRegime(t *testing.T) {
 		}, nil
 	})}
 
-	u, err := NewCodex(config.ProviderConfig{}).ReadUsage(context.Background())
+	u, err := NewCodex(testCodexAccount(config.ProviderConfig{})).ReadUsage(context.Background())
 	if err != nil {
 		t.Fatalf("ReadUsage: %v", err)
 	}
@@ -278,7 +278,7 @@ func TestCodexReadUsageIgnoresResetCreditFailure(t *testing.T) {
 		}, nil
 	})}
 
-	u, err := NewCodex(config.ProviderConfig{}).ReadUsage(context.Background())
+	u, err := NewCodex(testCodexAccount(config.ProviderConfig{})).ReadUsage(context.Background())
 	if err != nil {
 		t.Fatalf("ReadUsage: %v", err)
 	}
@@ -329,7 +329,7 @@ chatgpt_base_url = "https://api.openai.com"
 }
 
 func TestCodexTriggerDryRunUsesEphemeralExecCommand(t *testing.T) {
-	c := NewCodex(config.ProviderConfig{
+	c := NewCodex(testCodexAccount(config.ProviderConfig{
 		Prompt:          "ok",
 		Model:           "gpt-5.6-luna",
 		ReasoningEffort: "low",
@@ -338,7 +338,7 @@ func TestCodexTriggerDryRunUsesEphemeralExecCommand(t *testing.T) {
 			"--search",
 			"--sandbox", "danger-full-access",
 		},
-	})
+	}))
 
 	res, err := c.Trigger(context.Background(), true)
 	if err != nil {
@@ -356,7 +356,7 @@ func TestCodexTriggerDryRunUsesEphemeralExecCommand(t *testing.T) {
 // list, and the interactive CLI has no equivalent flag at all.
 func TestCodexTriggerNeverPersistsThePingSession(t *testing.T) {
 	fakeCodexHome(t)
-	res, err := NewCodex(config.ProviderConfig{Prompt: "ok"}).Trigger(context.Background(), true)
+	res, err := NewCodex(testCodexAccount(config.ProviderConfig{Prompt: "ok"})).Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatalf("dry-run trigger: %v", err)
 	}
@@ -410,7 +410,7 @@ func TestCodexRedeemResetCreditReportsOutcome(t *testing.T) {
 	fakeCodexHome(t)
 	var body []byte
 	useTransport(t, func(req *http.Request) (*http.Response, error) {
-		if req.Method != http.MethodPost || req.URL.String() != codexConsumeURL() {
+		if req.Method != http.MethodPost || req.URL.String() != codexConsumeURL(os.Getenv("CODEX_HOME")) {
 			t.Fatalf("consume request = %s %s", req.Method, req.URL)
 		}
 		if got := req.Header.Get("Content-Type"); got != "application/json" {
@@ -433,7 +433,7 @@ func TestCodexRedeemResetCreditReportsOutcome(t *testing.T) {
 		}, nil
 	})
 
-	got, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(), usage.ResetCredit{})
+	got, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(), usage.ResetCredit{})
 	if err != nil {
 		t.Fatalf("RedeemResetCredit: %v", err)
 	}
@@ -467,7 +467,7 @@ func TestCodexRedeemResetCreditNormalizesCamelCaseOutcomes(t *testing.T) {
 					Request:    req,
 				}, nil
 			})
-			got, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(), usage.ResetCredit{})
+			got, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(), usage.ResetCredit{})
 			if err != nil || got.Outcome != want {
 				t.Fatalf("outcome = %q (err %v), want %q", got, err, want)
 			}
@@ -484,7 +484,7 @@ func TestCodexRedeemResetCreditRejectsOutcomelessResponse(t *testing.T) {
 			Request:    req,
 		}, nil
 	})
-	if _, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(), usage.ResetCredit{}); err == nil {
+	if _, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(), usage.ResetCredit{}); err == nil {
 		t.Fatal("a response without an outcome must not be reported as a redemption")
 	}
 }
@@ -500,7 +500,7 @@ func TestCodexAutoRedeemSkipsUntilExpiryAndThenThrottles(t *testing.T) {
 			Request:    req,
 		}, nil
 	})
-	c := NewCodex(config.ProviderConfig{})
+	c := NewCodex(testCodexAccount(config.ProviderConfig{}))
 
 	fresh := &usage.Usage{ResetCredits: &usage.ResetCredits{Credits: []usage.ResetCredit{
 		{Status: "available", ExpiresAt: time.Now().Add(10 * 24 * time.Hour)},
@@ -595,7 +595,7 @@ func TestCodexTriggerRejectsRetiredModel(t *testing.T) {
 		catalogEntry{slug: "codex-auto-review", visibility: "hide", priority: 43},
 	)
 
-	c := NewCodex(config.ProviderConfig{Prompt: "ok", Model: "gpt-5.4-mini"})
+	c := NewCodex(testCodexAccount(config.ProviderConfig{Prompt: "ok", Model: "gpt-5.4-mini"}))
 	_, err := c.Trigger(context.Background(), true)
 	if err == nil {
 		t.Fatal("dry-run trigger succeeded, want a retired-model error")
@@ -619,7 +619,7 @@ func TestCodexTriggerAcceptsCataloguedAndUnsetModels(t *testing.T) {
 	)
 
 	for _, model := range []string{"gpt-5.6-luna", "codex-auto-review", ""} {
-		c := NewCodex(config.ProviderConfig{Prompt: "ok", Model: model})
+		c := NewCodex(testCodexAccount(config.ProviderConfig{Prompt: "ok", Model: model}))
 		if _, err := c.Trigger(context.Background(), true); err != nil {
 			t.Errorf("model %q rejected: %v", model, err)
 		}
@@ -632,7 +632,7 @@ func TestCodexTriggerAcceptsCataloguedAndUnsetModels(t *testing.T) {
 func TestCodexTriggerSkipsModelCheckWithoutCatalog(t *testing.T) {
 	fakeCodexHome(t)
 
-	c := NewCodex(config.ProviderConfig{Prompt: "ok", Model: "anything-at-all"})
+	c := NewCodex(testCodexAccount(config.ProviderConfig{Prompt: "ok", Model: "anything-at-all"}))
 	if _, err := c.Trigger(context.Background(), true); err != nil {
 		t.Fatalf("trigger without a models cache: %v", err)
 	}
@@ -665,7 +665,7 @@ func TestCodexUnsetModelPicksTheCheapestOverTheCLIWorkingModel(t *testing.T) {
 	)
 	writeCodexCLIConfig(t, `model = "gpt-5.6-sol"`)
 
-	res, err := NewCodex(config.ProviderConfig{Prompt: "ok"}).Trigger(context.Background(), true)
+	res, err := NewCodex(testCodexAccount(config.ProviderConfig{Prompt: "ok"})).Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatalf("dry-run trigger: %v", err)
 	}
@@ -687,7 +687,7 @@ func TestCodexCheapestModelPrefersTheLowestRanked(t *testing.T) {
 		catalogEntry{slug: "budget-old", visibility: "list", priority: 9, description: "Fast and affordable."},
 		catalogEntry{slug: "flagship", visibility: "list", priority: 1, description: "Our most capable model."},
 	)
-	if got := codexCheapestModel(); got != "budget-old" {
+	if got := codexCheapestModel(os.Getenv("CODEX_HOME")); got != "budget-old" {
 		t.Fatalf("codexCheapestModel() = %q, want budget-old", got)
 	}
 }
@@ -699,7 +699,7 @@ func TestCodexCheapestModelRecognizesMiniNaming(t *testing.T) {
 		catalogEntry{slug: "gpt-9", visibility: "list", priority: 1, description: "Our most capable model."},
 		catalogEntry{slug: "gpt-9-mini", visibility: "list", priority: 5, description: "Smaller variant."},
 	)
-	if got := codexCheapestModel(); got != "gpt-9-mini" {
+	if got := codexCheapestModel(os.Getenv("CODEX_HOME")); got != "gpt-9-mini" {
 		t.Fatalf("codexCheapestModel() = %q, want gpt-9-mini", got)
 	}
 }
@@ -714,7 +714,7 @@ func TestCodexUnsetModelFallsBackToTheCLIWhenNoBudgetTierExists(t *testing.T) {
 	)
 	writeCodexCLIConfig(t, `model = "gpt-6-astra"`)
 
-	res, err := NewCodex(config.ProviderConfig{Prompt: "ok"}).Trigger(context.Background(), true)
+	res, err := NewCodex(testCodexAccount(config.ProviderConfig{Prompt: "ok"})).Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatalf("dry-run trigger: %v", err)
 	}
@@ -734,7 +734,7 @@ func TestCodexConfiguredModelWinsOverTheCheapest(t *testing.T) {
 		catalogEntry{slug: "gpt-5.5", visibility: "list", priority: 12, description: "Previous generation."},
 	)
 
-	res, err := NewCodex(config.ProviderConfig{Prompt: "ok", Model: "gpt-5.5"}).Trigger(context.Background(), true)
+	res, err := NewCodex(testCodexAccount(config.ProviderConfig{Prompt: "ok", Model: "gpt-5.5"})).Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatalf("dry-run trigger: %v", err)
 	}
@@ -757,7 +757,7 @@ func writeCodexCLIConfig(t *testing.T, contents string) {
 // user's Codex config.
 func TestCodexTriggerRunsTheSyntheticSessionWithoutHooksOrWriteAccess(t *testing.T) {
 	fakeCodexHome(t)
-	res, err := NewCodex(config.ProviderConfig{Prompt: "ok"}).Trigger(context.Background(), true)
+	res, err := NewCodex(testCodexAccount(config.ProviderConfig{Prompt: "ok"})).Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatalf("dry-run trigger: %v", err)
 	}

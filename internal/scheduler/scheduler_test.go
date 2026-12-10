@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 )
 
 type stubProvider struct {
+	key      config.AccountKey
 	mu       sync.Mutex
 	usage    *usage.Usage
 	readErr  error
@@ -25,7 +28,13 @@ type stubProvider struct {
 	triggers int
 }
 
-func (p *stubProvider) Name() string { return "stub" }
+func (p *stubProvider) Account() config.Account {
+	key := p.key
+	if key.Kind == "" {
+		key = config.AccountKey{Kind: "stub", Name: "default"}
+	}
+	return config.Account{Key: key}
+}
 
 func (p *stubProvider) ReadUsage(context.Context) (*usage.Usage, error) {
 	p.mu.Lock()
@@ -410,7 +419,7 @@ func TestRunTargetWakesWhenRedeemNudges(t *testing.T) {
 	p.mu.Lock()
 	p.usage = &usage.Usage{FiveHour: usage.Window{WindowSeconds: 18000}, Weekly: usage.Window{WindowSeconds: 604800}}
 	p.mu.Unlock()
-	if err := Nudge(p.Name()); err != nil {
+	if err := Nudge(p.Account().Key); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, time.Second, func() bool {
@@ -713,5 +722,71 @@ func TestTriggerCost(t *testing.T) {
 	want := " — 100 tokens (in 90 / out 10), $0.0110"
 	if got := triggerCost(res); got != want {
 		t.Fatalf("triggerCost = %q, want %q", got, want)
+	}
+}
+
+// A nudge is per account: a legacy kind-wide file wakes nobody, and one
+// account's nudge does not wake its sibling.
+func TestNudgeWakesOnlyItsAccount(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", root)
+	defer func(recheck, nap time.Duration) { stateRecheck, wallClockNap = recheck, nap }(stateRecheck, wallClockNap)
+	stateRecheck, wallClockNap = time.Hour, 5*time.Millisecond
+
+	exhausted := func() *usage.Usage {
+		return &usage.Usage{
+			FiveHour: usage.Window{WindowSeconds: 18000},
+			Weekly:   usage.Window{UsedPercent: 100, ResetsAt: time.Now().Add(69 * time.Hour), WindowSeconds: 604800},
+		}
+	}
+	a := &stubProvider{key: config.AccountKey{Kind: "stub", Name: "a"}, usage: exhausted()}
+	b := &stubProvider{key: config.AccountKey{Kind: "stub", Name: "b"}, usage: exhausted()}
+	stopA := runStub(t, Target{Provider: a})
+	defer stopA()
+	stopB := runStub(t, Target{Provider: b})
+	defer stopB()
+
+	settleAndCount(t, a)
+	settleAndCount(t, b)
+
+	// The old kind-wide file must not wake either account.
+	legacy := filepath.Join(root, "limitping", "nudge", "stub")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyBody := []byte(time.Now().Format(time.RFC3339))
+	if err := os.WriteFile(legacy, legacyBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	readsA, triggersA := a.counts()
+	readsB, triggersB := b.counts()
+	if readsA == 0 || readsB == 0 {
+		t.Fatalf("accounts did not poll before the legacy nudge (reads %d/%d)", readsA, readsB)
+	}
+	if triggersA != 0 || triggersB != 0 {
+		t.Fatalf("a legacy kind-wide nudge woke an account (triggers %d/%d)", triggersA, triggersB)
+	}
+	if got, err := os.ReadFile(legacy); err != nil || string(got) != string(legacyBody) {
+		t.Fatalf("legacy nudge file changed: %q (err %v)", got, err)
+	}
+
+	a.mu.Lock()
+	a.usage = &usage.Usage{FiveHour: usage.Window{WindowSeconds: 18000}, Weekly: usage.Window{WindowSeconds: 604800}}
+	a.mu.Unlock()
+	if err := Nudge(a.Account().Key); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, time.Second, func() bool { _, triggers := a.counts(); return triggers == 1 })
+	if _, triggers := b.counts(); triggers != 0 {
+		t.Fatal("account a's nudge woke account b")
+	}
+	want := filepath.Join(root, "limitping", "nudge", "accounts", "stub", "acct-a", "changed")
+	got, err := nudgePath(a.Account().Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("nudgePath = %q, want %q", got, want)
 	}
 }

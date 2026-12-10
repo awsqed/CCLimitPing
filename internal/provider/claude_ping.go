@@ -48,6 +48,21 @@ var claudePingEnv = []string{
 	"CLAUDE_CODE_SKIP_PROMPT_HISTORY=1",
 }
 
+// claudePingEnvironment builds the ping's child environment: the account's
+// credential routing plus the ping-only switches, on a fresh slice.
+func claudePingEnvironment(base []string, loc auth.ClaudeLocation) []string {
+	set := make(map[string]string, len(claudePingEnv)+1)
+	for _, kv := range claudePingEnv {
+		k, v, _ := strings.Cut(kv, "=")
+		set[k] = v
+	}
+	if loc.DefaultStore {
+		return auth.OverrideEnv(base, set, "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")
+	}
+	set["CLAUDE_CONFIG_DIR"] = loc.Dir
+	return auth.OverrideEnv(base, set, "CLAUDE_SECURESTORAGE_CONFIG_DIR")
+}
+
 // claudePingDir picks the directory the ping runs in. Claude Code asks whether
 // to trust a directory it has not been told to, and the ping cannot answer —
 // so a watch started from an untrusted directory (the home directory, say,
@@ -67,8 +82,8 @@ var claudePingEnv = []string{
 // worth reproducing; a directory trusted that way is merely borrowed for when
 // it need not be. It returns "" when nothing better than the working directory
 // is available, leaving the trust dialog to report the problem.
-func claudePingDir(canBorrow bool) (dir string, borrowed bool) {
-	trusted := claudeTrustedDirs()
+func claudePingDir(loc auth.ClaudeLocation, canBorrow bool) (dir string, borrowed bool) {
+	trusted := claudeTrustedDirs(loc)
 	cwd, err := os.Getwd()
 	if err != nil {
 		return "", false
@@ -100,11 +115,8 @@ func claudePingDir(canBorrow bool) (dir string, borrowed bool) {
 
 // claudeTrustedDirs reads the directories Claude Code has been told to trust
 // from its global config. Unreadable means none.
-func claudeTrustedDirs() map[string]bool {
-	path, err := auth.ClaudeGlobalConfigPath()
-	if err != nil {
-		return nil
-	}
+func claudeTrustedDirs(loc auth.ClaudeLocation) map[string]bool {
+	path := loc.GlobalConfigPath()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
@@ -216,14 +228,11 @@ func newClaudeSessionID() string {
 // unique by construction — is looked up across all of them. Anything but a
 // UUID is refused outright: the id goes into a glob, and only the one this
 // ping generated may ever match.
-func removeClaudePingTranscript(sessionID string) {
+func (c *Claude) removePingTranscript(sessionID string) {
 	if !claudeSessionIDRE.MatchString(sessionID) {
 		return
 	}
-	dir, err := auth.ClaudeConfigDir()
-	if err != nil {
-		return
-	}
+	dir := c.loc.Dir
 	matches, _ := filepath.Glob(filepath.Join(dir, "projects", "*", sessionID+".jsonl"))
 	for _, path := range matches {
 		_ = os.Remove(path)

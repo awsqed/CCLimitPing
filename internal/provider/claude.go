@@ -83,8 +83,9 @@ func (e *ClaudeSubscriptionAccessError) Unwrap() error { return e.Err }
 // because it is billed through Agent SDK/API credits rather than Claude
 // subscription limits.
 type Claude struct {
-	cfg  config.ProviderConfig
-	auth tokenSource
+	account config.Account
+	loc     auth.ClaudeLocation
+	auth    tokenSource
 
 	redeemMu   sync.Mutex
 	lastRedeem time.Time // last automatic reset-card claim, for the cooldown
@@ -95,26 +96,21 @@ type Claude struct {
 	cardsReadAt time.Time           // when they were read; zero = never
 }
 
-func NewClaude(cfg config.ProviderConfig) *Claude {
-	return &Claude{cfg: cfg, auth: auth.NewClaudeAuth()}
+func NewClaude(account config.Account) *Claude {
+	loc := auth.ClaudeLocation{Dir: account.CredentialDir, DefaultStore: account.DefaultStore}
+	return &Claude{account: account, loc: loc, auth: auth.NewClaudeAuth(loc)}
 }
 
-func (c *Claude) Name() string { return "claude" }
+func (c *Claude) Account() config.Account { return c.account }
 
+// ActiveTask reports a turn only from hooks. Claude Code's session list is not
+// reliably scoped to a configured account's credential directory, so it is
+// never used for scheduler activity; without hooks there is no signal.
 func (c *Claude) ActiveTask(ctx context.Context) (string, bool, error) {
-	// The CLI hooks (see `limitping hooks install`) are the primary signal.
-	// Without them, Claude Code's own session list says which sessions are
-	// mid-turn; a Claude Code too old to have one leaves the scheduler to just
-	// ping. Neither guesses from the process list.
-	if activity.Enabled("claude") {
-		return activity.Active("claude")
+	if activity.Enabled(c.account.Key) {
+		return activity.Active(c.account.Key)
 	}
-	sessions, err := ClaudeSessions(ctx)
-	if err != nil {
-		return "", false, nil
-	}
-	desc, busy := claudeBusySession(sessions)
-	return desc, busy, nil
+	return "", false, nil
 }
 
 type claudeWindow struct {
@@ -383,15 +379,15 @@ func normalizedClaudeVersion(raw string) string {
 }
 
 func (c *Claude) Trigger(ctx context.Context, dryRun bool) (*TriggerResult, error) {
-	prompt := c.cfg.Prompt
+	prompt := c.account.ProviderConfig.Prompt
 	if prompt == "" {
 		prompt = "."
 	}
 	args := []string{}
-	if c.cfg.Model != "" {
-		args = append(args, "--model", c.cfg.Model)
+	if c.account.ProviderConfig.Model != "" {
+		args = append(args, "--model", c.account.ProviderConfig.Model)
 	}
-	extra := claudeInteractiveArgs(c.cfg.ExtraArgs)
+	extra := claudeInteractiveArgs(c.account.ProviderConfig.ExtraArgs)
 	sessionID := newClaudeSessionID()
 	isolation := claudePingIsolationArgs(sessionID, extra)
 	if !slices.Contains(isolation, "--session-id") {
@@ -404,12 +400,12 @@ func (c *Claude) Trigger(ctx context.Context, dryRun bool) (*TriggerResult, erro
 	args = append(args, "--", prompt)
 
 	// Only a ping whose transcript will be deleted may borrow a directory.
-	dir, borrowed := claudePingDir(sessionID != "")
+	dir, borrowed := claudePingDir(c.loc, sessionID != "")
 
 	// An unset model leaves Model empty: Claude Code resolves its own default
 	// from settings precedence limitping does not reproduce, and guessing would
 	// be worse than saying nothing.
-	res := &TriggerResult{Command: "claude " + shellJoin(args), Model: c.cfg.Model}
+	res := &TriggerResult{Command: "claude " + shellJoin(args), Model: c.account.ProviderConfig.Model}
 	if borrowed {
 		res.Command = "cd " + shellJoin([]string{dir}) + " && " + res.Command
 	}
@@ -419,7 +415,7 @@ func (c *Claude) Trigger(ctx context.Context, dryRun bool) (*TriggerResult, erro
 
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), claudePingEnv...)
+	cmd.Env = claudePingEnvironment(os.Environ(), c.loc)
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		return res, fmt.Errorf("claude interactive failed to start: %w", err)
@@ -445,7 +441,7 @@ func (c *Claude) Trigger(ctx context.Context, dryRun bool) (*TriggerResult, erro
 		case <-exited:
 		case <-time.After(claudeTranscriptWait):
 		}
-		removeClaudePingTranscript(sessionID)
+		c.removePingTranscript(sessionID)
 	}()
 
 	// Phase 1: wait for the TUI to render and settle so the submit Enter lands on

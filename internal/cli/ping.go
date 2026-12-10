@@ -18,16 +18,15 @@ func newPingCmd() *cobra.Command {
 	var dryRun bool
 	text := localizedText()
 	cmd := &cobra.Command{
-		Use:       "ping [provider]",
-		Aliases:   []string{"p"},
-		Short:     text.pingShort,
-		Long:      text.pingLong,
-		Args:      cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs),
-		ValidArgs: []string{"claude", "codex", "opencode-go", "all"},
+		Use:     "ping [selector]",
+		Aliases: []string{"p"},
+		Short:   text.pingShort,
+		Long:    text.pingLong,
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := "all"
-			if len(args) > 0 {
-				name = args[0]
+			name, err := selectorFrom(cmd, args)
+			if err != nil {
+				return err
 			}
 			cfg, err := config.Load()
 			if err != nil {
@@ -42,6 +41,7 @@ func newPingCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, text.pingDryRunFlag)
+	cmd.Flags().String(providerFlagName, "", text.providerFlag)
 	return cmd
 }
 
@@ -71,7 +71,7 @@ func runPings(ctx context.Context, out io.Writer, text cliText, providers []prov
 // runPing triggers one provider with live feedback so the user can see what the
 // CLI is doing during the (often multi-second) shell-out.
 func runPing(parent context.Context, out io.Writer, text cliText, p provider.Provider, dryRun, tty bool) error {
-	name := p.Name()
+	name := p.Account().Key.String()
 
 	// Resolve the exact command first (a dry-run Trigger executes nothing).
 	dry, err := p.Trigger(parent, true)

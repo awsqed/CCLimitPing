@@ -91,14 +91,14 @@ type pendingClaimsFile struct {
 // at the same instant could lose one update. Claims are rare and minutes
 // apart, and each process's own attempt keys still apply, so a lock would
 // guard against very little.
-type pendingClaims struct{ provider string }
+type pendingClaims struct{ key config.AccountKey }
 
 func (p pendingClaims) path() (string, error) {
 	dir, err := config.Dir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "reset-claims", p.provider+".json"), nil
+	return filepath.Join(p.key.StatePath(filepath.Join(dir, "reset-claims")), "claims.json"), nil
 }
 
 func (p pendingClaims) read() pendingClaimsFile {
@@ -176,7 +176,7 @@ func (p pendingClaims) write(f pendingClaimsFile) error {
 	}
 	// CreateTemp makes the file 0600: it holds request ids, nobody else's
 	// business.
-	tmp, err := os.CreateTemp(dir, "."+p.provider+"-*.json")
+	tmp, err := os.CreateTemp(dir, ".claims-*.json")
 	if err != nil {
 		return err
 	}

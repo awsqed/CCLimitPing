@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wavever/CCLimitPing/internal/config"
 	"github.com/wavever/CCLimitPing/internal/provider"
 	"github.com/wavever/CCLimitPing/internal/usage"
 )
@@ -18,6 +19,7 @@ import (
 // asked to spend.
 type fakeRedeemer struct {
 	name    string
+	key     config.AccountKey
 	u       *usage.Usage
 	readErr error
 	outcome string
@@ -25,7 +27,12 @@ type fakeRedeemer struct {
 	spent   []usage.ResetCredit
 }
 
-func (f *fakeRedeemer) Name() string { return f.name }
+func (f *fakeRedeemer) Account() config.Account {
+	if f.key.Kind != "" {
+		return config.Account{Key: f.key}
+	}
+	return config.Account{Key: config.AccountKey{Kind: f.name, Name: "default"}}
+}
 func (f *fakeRedeemer) ReadUsage(context.Context) (*usage.Usage, error) {
 	return f.u, f.readErr
 }
@@ -111,11 +118,11 @@ func TestRunRedeemSpendsTheCardItShowed(t *testing.T) {
 		t.Fatalf("spent = %+v, want the card that was shown", claude.spent)
 	}
 	// A running watch waiting out the window the card just ended is told so.
-	if _, err := os.Stat(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "limitping", "nudge", "claude")); err != nil {
+	if _, err := os.Stat(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "limitping", "nudge", "accounts", "claude", "acct-default", "changed")); err != nil {
 		t.Fatalf("redeem did not nudge the watch: %v", err)
 	}
 	got := out.String()
-	for _, want := range []string{"claude  redeeming 1 reset credit — Opus 5.5 launch (expires", "claude  redeemed"} {
+	for _, want := range []string{"claude:default redeeming 1 reset credit — Opus 5.5 launch (expires", "claude:default redeemed"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("output = %q, want it to contain %q", got, want)
 		}
@@ -129,7 +136,7 @@ func TestRunRedeemAsksWhichProviderWhenBothHoldResets(t *testing.T) {
 	ps := []provider.Provider{claude, codex}
 
 	err := runRedeem(context.Background(), &bytes.Buffer{}, enText, ps, false, false)
-	if err == nil || !strings.Contains(err.Error(), "claude, codex") {
+	if err == nil || !strings.Contains(err.Error(), "claude:default, codex:default") {
 		t.Fatalf("err = %v, want a request to name a provider", err)
 	}
 	if len(claude.spent)+len(codex.spent) != 0 {
@@ -141,7 +148,7 @@ func TestRunRedeemAsksWhichProviderWhenBothHoldResets(t *testing.T) {
 	if err := runRedeem(context.Background(), &out, enText, ps, true, false); err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
-	if !strings.Contains(out.String(), "claude ") || !strings.Contains(out.String(), "codex ") {
+	if !strings.Contains(out.String(), "claude:default ") || !strings.Contains(out.String(), "codex:default ") {
 		t.Fatalf("dry run output = %q, want both plans", out.String())
 	}
 }
@@ -150,16 +157,17 @@ func TestRunRedeemSurvivesOneProviderFailingToRead(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // redeem nudges watch through the config dir
 	claude := &fakeRedeemer{name: "claude", readErr: errors.New("not logged in")}
 	codex := &fakeRedeemer{name: "codex", u: holding(usage.ResetCredit{Status: "available", ExpiresAt: time.Now().Add(time.Hour)}), outcome: provider.RedeemReset}
-	if err := runRedeem(context.Background(), &bytes.Buffer{}, enText, []provider.Provider{claude, codex}, false, false); err != nil {
-		t.Fatalf("runRedeem: %v", err)
+	err := runRedeem(context.Background(), &bytes.Buffer{}, enText, []provider.Provider{claude, codex}, false, false)
+	if err == nil || !strings.Contains(err.Error(), "not logged in") || !strings.Contains(err.Error(), "select one account explicitly") {
+		t.Fatalf("err = %v, want the read failure and a request to pick an account", err)
 	}
-	if len(codex.spent) != 1 {
-		t.Fatal("the provider that could be read did not redeem")
+	if len(codex.spent) != 0 {
+		t.Fatal("redeemed although another account's cards could not be read")
 	}
 
 	// With nothing to redeem anywhere, the read failure is the answer.
 	codex.u = holding()
-	err := runRedeem(context.Background(), &bytes.Buffer{}, enText, []provider.Provider{claude, codex}, false, false)
+	err = runRedeem(context.Background(), &bytes.Buffer{}, enText, []provider.Provider{claude, codex}, false, false)
 	if err == nil || !strings.Contains(err.Error(), "not logged in") {
 		t.Fatalf("err = %v, want the read failure reported", err)
 	}
@@ -175,7 +183,7 @@ func TestRunRedeemSaysWhyNothingCanBeSpent(t *testing.T) {
 		want []string
 	}{
 		{"cards could not be read", &usage.Usage{ResetCreditsError: errors.New("the reset-card request was refused: HTTP 400")},
-			[]string{"claude: the reset credits could not be read", "HTTP 400"}},
+			[]string{"claude:default: the reset credits could not be read", "HTTP 400"}},
 		{"cards held but none usable", holding(
 			usage.ResetCredit{Status: provider.ClaudeGrantPaused, ID: "a"},
 			usage.ResetCredit{Status: provider.ClaudeGrantQueued, ID: "b"},
@@ -228,5 +236,83 @@ func TestNextRedeemableCreditPrefersTheResetThatLapses(t *testing.T) {
 	)
 	if got, ok := nextRedeemableCredit(u, now); !ok || got.ID != "dated" {
 		t.Fatalf("nextRedeemableCredit() = %q/%t, want the one with an expiry", got.ID, ok)
+	}
+}
+
+func TestRunRedeemTreatsResetCreditsErrorAsUnreadableBeforePlanning(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(t *testing.T, dir string) []provider.Provider
+	}{
+		{"unreadable candidate", func(t *testing.T, dir string) []provider.Provider {
+			u := holding(usage.ResetCredit{Status: "available", ID: "g"})
+			u.ResetCreditsError = errors.New("cards unavailable")
+			return []provider.Provider{&fakeRedeemer{name: "claude", u: u, outcome: provider.RedeemReset}}
+		}},
+		{"one confirmed plus unreadable sibling", func(t *testing.T, dir string) []provider.Provider {
+			confirmed := &fakeRedeemer{name: "codex", u: holding(usage.ResetCredit{Status: "available", ExpiresAt: time.Now().Add(time.Hour)}), outcome: provider.RedeemReset}
+			u := holding(usage.ResetCredit{Status: "available", ID: "g"})
+			u.ResetCreditsError = errors.New("cards unavailable")
+			unreadable := &fakeRedeemer{name: "claude", u: u, outcome: provider.RedeemReset}
+			return []provider.Provider{unreadable, confirmed}
+		}},
+		{"two confirmed plus unreadable sibling", func(t *testing.T, dir string) []provider.Provider {
+			a := &fakeRedeemer{key: config.AccountKey{Kind: "claude", Name: "a"}, u: holding(usage.ResetCredit{Status: "available", ID: "a"}), outcome: provider.RedeemReset}
+			b := &fakeRedeemer{key: config.AccountKey{Kind: "claude", Name: "b"}, u: holding(usage.ResetCredit{Status: "available", ID: "b"}), outcome: provider.RedeemReset}
+			u := holding(usage.ResetCredit{Status: "available", ID: "g"})
+			u.ResetCreditsError = errors.New("cards unavailable")
+			unreadable := &fakeRedeemer{key: config.AccountKey{Kind: "codex", Name: "default"}, u: u, outcome: provider.RedeemReset}
+			return []provider.Provider{unreadable, a, b}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", dir)
+			ps := tc.build(t, dir)
+			for _, force := range []bool{false, true} {
+				err := runRedeem(context.Background(), &bytes.Buffer{}, enText, ps, false, force)
+				if err == nil {
+					t.Fatalf("force=%t: selection with unreadable cards succeeded", force)
+				}
+				if tc.name != "two confirmed plus unreadable sibling" && !strings.Contains(err.Error(), "cards unavailable") {
+					t.Fatalf("force=%t err = %v, want the account-labelled card read failure", force, err)
+				}
+				for _, p := range ps {
+					if len(p.(*fakeRedeemer).spent) != 0 {
+						t.Fatalf("force=%t: redeemed despite an unreadable sibling", force)
+					}
+				}
+			}
+			entries, err := os.ReadDir(filepath.Join(dir, "limitping", "nudge", "accounts"))
+			if err == nil && len(entries) != 0 {
+				t.Fatalf("unreadable selection wrote a nudge: %v", entries)
+			}
+			if entries, err := os.ReadDir(filepath.Join(dir, "limitping", "reset-claims")); err == nil && len(entries) != 0 {
+				t.Fatalf("unreadable selection changed reset claims: %v", entries)
+			}
+		})
+	}
+}
+
+func TestZeroPlanRedeemDryRunReturnsOnlyReadErrors(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	u := holding(usage.ResetCredit{Status: "available", ID: "g"})
+	u.ResetCreditsError = errors.New("cards unavailable")
+	claude := &fakeRedeemer{name: "claude", u: u}
+	var out bytes.Buffer
+	err := runRedeem(context.Background(), &out, enText, []provider.Provider{claude}, true, false)
+	if err == nil || !strings.Contains(err.Error(), "cards unavailable") {
+		t.Fatalf("err = %v, want the read error", err)
+	}
+	if strings.Contains(err.Error(), "reset credits available") {
+		t.Fatalf("dry run returned a real-run no-credit error: %v", err)
+	}
+	if !strings.Contains(out.String(), enText.redeemDryRunNote) {
+		t.Fatalf("dry run output = %q, want the dry-run note", out.String())
+	}
+	if len(claude.spent) != 0 {
+		t.Fatal("dry run spent a reset")
 	}
 }

@@ -23,14 +23,13 @@ import (
 // extraArgs, e.g. --yolo) under a PTY, wiring the user's terminal straight
 // through, while watchAndContinue injects the continue message whenever the 5h
 // limit recovers after being hit. providerName must be "claude" or "codex".
-func runContinueProxy(ctx context.Context, out io.Writer, providerName string, extraArgs []string, cfg config.Config) error {
-	p, err := buildProvider(providerName, cfg)
-	if err != nil {
-		return err
-	}
-	msg := continueMessage(cfg, providerName)
+func runContinueProxy(ctx context.Context, out io.Writer, account config.Account, extraArgs []string, cfg config.Config) error {
+	p := buildProvider(account)
+	providerName := account.Key.Kind
+	id := account.Key.String()
+	msg := continueMessage(cfg, account)
 
-	lg := newProxyLogger()
+	lg := newProxyLogger(account.Key)
 	defer lg.close()
 
 	// SIGTERM tears the child down so the deferred terminal restore runs. We do
@@ -39,16 +38,17 @@ func runContinueProxy(ctx context.Context, out io.Writer, providerName string, e
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM)
 	defer stop()
 
-	label := providerName
+	label := id
 	if len(extraArgs) > 0 {
 		label += " " + strings.Join(extraArgs, " ")
 	}
 	fmt.Fprintf(out, localizedText().continueStartedFmt, label, msg)
 
 	cwd, _ := os.Getwd()
-	lg.logf("started: provider=%s args=%v cwd=%s continue=%q", providerName, extraArgs, cwd, msg)
+	lg.logf("started: provider=%s args=%v cwd=%s continue=%q", id, extraArgs, cwd, msg)
 
 	cmd := exec.CommandContext(ctx, providerName, extraArgs...) // plain CLI; the user drives it
+	cmd.Env = accountEnv(os.Environ(), account)
 	// On cancellation ask the CLI to exit gracefully (restore its terminal
 	// state, save session state) instead of exec's default SIGKILL; escalate to
 	// a kill only after WaitDelay.
@@ -100,7 +100,9 @@ func runContinueProxy(ctx context.Context, out io.Writer, providerName string, e
 	var selfResumed func(context.Context) bool
 	if providerName == "claude" {
 		pid := cmd.Process.Pid
-		selfResumed = func(ctx context.Context) bool { return claudeSelfResumed(ctx, detector, pid, lg) }
+		selfResumed = func(ctx context.Context) bool {
+			return claudeSelfResumed(ctx, detector, pid, lg, claudeLocation(account))
+		}
 	}
 	go watchAndContinue(ctx, p, inject, msg, cfg, detector, lg, selfResumed)
 

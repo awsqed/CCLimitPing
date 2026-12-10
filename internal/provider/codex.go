@@ -50,34 +50,39 @@ const (
 // with a headless `codex exec --ephemeral` request, so a ping leaves no session
 // behind in the Codex thread list.
 type Codex struct {
-	cfg  config.ProviderConfig
-	auth *auth.CodexAuth
+	account config.Account
+	auth    *auth.CodexAuth
 
 	redeemMu   sync.Mutex
 	lastRedeem time.Time // last automatic redemption attempt, for the cooldown
 	attempts   redeemAttempts
 }
 
-func NewCodex(cfg config.ProviderConfig) *Codex {
+func NewCodex(account config.Account) *Codex {
 	return &Codex{
-		cfg:  cfg,
-		auth: auth.NewCodexAuth(),
+		account: account,
+		auth:    auth.NewCodexAuth(account.CredentialDir),
 	}
 }
 
-func (c *Codex) Name() string { return "codex" }
+func (c *Codex) Account() config.Account { return c.account }
 
 func (c *Codex) ActiveTask(ctx context.Context) (string, bool, error) {
-	return codexActiveTask(ctx)
+	if activity.Enabled(c.account.Key) {
+		return activity.Active(c.account.Key)
+	}
+	_ = ctx
+	desc, busy := codexBusySession(c.account.CredentialDir, time.Now())
+	return desc, busy, nil
 }
 
 func (c *Codex) ReadUsage(ctx context.Context) (*usage.Usage, error) {
-	body, r, err := readCodexUsage(ctx, c.auth)
+	body, r, err := readCodexUsage(ctx, c.auth, c.account.CredentialDir)
 	if err != nil {
 		return nil, err
 	}
-	u := codexUsageToUsage(c.Name(), body, r)
-	if credits, err := readCodexResetCredits(ctx, c.auth); err == nil {
+	u := codexUsageToUsage(c.account.Key.Kind, body, r)
+	if credits, err := readCodexResetCredits(ctx, c.auth, c.account.CredentialDir); err == nil {
 		u.ResetCredits = credits
 	} else if r.ResetCredits != nil {
 		// The detail endpoint is private and may go away; the usage response
@@ -90,7 +95,7 @@ func (c *Codex) ReadUsage(ctx context.Context) (*usage.Usage, error) {
 }
 
 func (c *Codex) Trigger(ctx context.Context, dryRun bool) (*TriggerResult, error) {
-	return triggerCodex(ctx, c.cfg, dryRun)
+	return triggerCodex(ctx, c.account, dryRun)
 }
 
 // RedeemResetCredit spends credit right now — or, when it carries no id, the
@@ -130,7 +135,7 @@ func (c *Codex) AutoRedeemResetCredit(ctx context.Context, u *usage.Usage) (Rede
 // not know, leaves the attempt in doubt.
 func (c *Codex) claim(ctx context.Context, credit usage.ResetCredit, idempotencyKey string) (RedeemResult, claimSettlement, error) {
 	account, _ := c.auth.AccountID(ctx)
-	return pendingClaims{provider: "codex"}.claim(codexCreditKeyBase(credit), account, credit.Left, idempotencyKey,
+	return pendingClaims{key: c.account.Key}.claim(codexCreditKeyBase(credit), account, credit.Left, idempotencyKey,
 		func(key string) (RedeemResult, claimSettlement, error) {
 			outcome, s, err := c.consumeResetCredit(ctx, credit.ID, key)
 			switch {
@@ -162,7 +167,7 @@ func (c *Codex) consumeResetCredit(ctx context.Context, creditID, idempotencyKey
 	if creditID != "" {
 		params["creditId"] = creditID
 	}
-	result, err := codexAppServerCall(ctx, "account/rateLimitResetCredit/consume", params)
+	result, err := codexAppServerCall(ctx, c.account.CredentialDir, "account/rateLimitResetCredit/consume", params)
 	if errors.Is(err, errCodexAppServerUnavailable) {
 		return c.consumeResetCreditHTTP(ctx, creditID, idempotencyKey)
 	}
@@ -196,7 +201,7 @@ func (c *Codex) consumeResetCreditHTTP(ctx context.Context, creditID, idempotenc
 	}
 	accountID, _ := c.auth.AccountID(ctx)
 	resp, err := fetchWithAuth(ctx, c.auth, func(token string) (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, codexConsumeURL(), bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, codexConsumeURL(c.account.CredentialDir), bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
 		}
@@ -268,17 +273,6 @@ func creditIdempotencyKey(c usage.ResetCredit) string {
 	return first.key(codexCreditKeyBase(c))
 }
 
-func codexActiveTask(_ context.Context) (string, bool, error) {
-	// The CLI hooks (see `limitping hooks install`) are the primary signal.
-	// Without them, Codex's own session log says which sessions are mid-turn.
-	// Neither guesses from the process list.
-	if activity.Enabled("codex") {
-		return activity.Active("codex")
-	}
-	desc, busy := codexBusySession(time.Now())
-	return desc, busy, nil
-}
-
 type codexWindow struct {
 	UsedPercent        float64 `json:"used_percent"`
 	LimitWindowSeconds int     `json:"limit_window_seconds"`
@@ -333,11 +327,11 @@ type codexResetCredit struct {
 	RedeemedAt string `json:"redeemed_at"`
 }
 
-func readCodexUsage(ctx context.Context, auth *auth.CodexAuth) ([]byte, codexUsageResp, error) {
+func readCodexUsage(ctx context.Context, auth *auth.CodexAuth, home string) ([]byte, codexUsageResp, error) {
 	var r codexUsageResp
 	accountID, _ := auth.AccountID(ctx)
 	body, err := fetchWithAuth(ctx, auth, func(token string) (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexUsageURL(), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexUsageURL(home), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -359,11 +353,11 @@ func readCodexUsage(ctx context.Context, auth *auth.CodexAuth) ([]byte, codexUsa
 	return body, r, nil
 }
 
-func readCodexResetCredits(ctx context.Context, auth *auth.CodexAuth) (*usage.ResetCredits, error) {
+func readCodexResetCredits(ctx context.Context, auth *auth.CodexAuth, home string) (*usage.ResetCredits, error) {
 	var r codexResetCreditsResp
 	accountID, _ := auth.AccountID(ctx)
 	body, err := fetchWithAuth(ctx, auth, func(token string) (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexResetCreditsURL(), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexResetCreditsURL(home), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -441,9 +435,9 @@ func parseCodexResetTime(raw string) time.Time {
 	return t
 }
 
-func codexUsageURL() string {
+func codexUsageURL(home string) string {
 	base := codexDefaultBaseURL
-	if contents, err := os.ReadFile(codexConfigPath()); err == nil {
+	if contents, err := os.ReadFile(codexConfigPath(home)); err == nil {
 		if configured := parseCodexBaseURL(string(contents)); configured != "" {
 			base = configured
 		}
@@ -451,9 +445,9 @@ func codexUsageURL() string {
 	return codexUsageURLFromBase(base)
 }
 
-func codexResetCreditsURL() string {
+func codexResetCreditsURL(home string) string {
 	base := codexDefaultBaseURL
-	if contents, err := os.ReadFile(codexConfigPath()); err == nil {
+	if contents, err := os.ReadFile(codexConfigPath(home)); err == nil {
 		if configured := parseCodexBaseURL(string(contents)); configured != "" {
 			base = configured
 		}
@@ -478,9 +472,9 @@ func codexResetCreditsURLFromBase(base string) string {
 	return codexResetURLFromBase(base, codexResetPath)
 }
 
-func codexConsumeURL() string {
+func codexConsumeURL(home string) string {
 	base := codexDefaultBaseURL
-	if contents, err := os.ReadFile(codexConfigPath()); err == nil {
+	if contents, err := os.ReadFile(codexConfigPath(home)); err == nil {
 		if configured := parseCodexBaseURL(string(contents)); configured != "" {
 			base = configured
 		}
@@ -529,18 +523,18 @@ func parseCodexBaseURL(contents string) string {
 // means "spend as little as possible", not "use my Codex working model": the
 // cheapest catalogued model is picked explicitly. Empty means the catalog could
 // not answer, and the CLI is left to choose as before.
-func codexPingModel(configured string) string {
+func codexPingModel(configured, home string) string {
 	if configured != "" {
 		return configured
 	}
-	return codexCheapestModel()
+	return codexCheapestModel(home)
 }
 
 // codexCLIConfiguredModel is the model set in the Codex CLI's own config, used
 // only to report what an un-pinned ping will run on. It is never chosen: a
 // working model is typically a much more expensive tier than a ping needs.
-func codexCLIConfiguredModel() string {
-	contents, err := os.ReadFile(codexConfigPath())
+func codexCLIConfiguredModel(home string) string {
+	contents, err := os.ReadFile(codexConfigPath(home))
 	if err != nil {
 		return ""
 	}
@@ -557,16 +551,12 @@ func parseCodexModel(contents string) string {
 	return strings.TrimSpace(cfg.Model)
 }
 
-func codexConfigPath() string {
-	dir, err := auth.CodexHome()
-	if err != nil {
-		return filepath.Join(".codex", "config.toml")
-	}
-	return filepath.Join(dir, "config.toml")
+func codexConfigPath(home string) string {
+	return filepath.Join(home, "config.toml")
 }
 
-func codexModelsCachePath() string {
-	return filepath.Join(filepath.Dir(codexConfigPath()), "models_cache.json")
+func codexModelsCachePath(home string) string {
+	return filepath.Join(home, "models_cache.json")
 }
 
 // checkCodexModel rejects a configured model the Codex CLI's own catalog no
@@ -575,11 +565,11 @@ func codexModelsCachePath() string {
 // server-side error at window rollover — precisely when nobody is watching.
 // The catalog is a private Codex file: any problem reading it skips the check
 // rather than blocking a ping that would otherwise have worked.
-func checkCodexModel(model string) error {
+func checkCodexModel(model, home string) error {
 	if model == "" {
 		return nil // resolved from the catalog, so never stale
 	}
-	catalog := codexModelCatalog()
+	catalog := codexModelCatalog(home)
 	if len(catalog) == 0 {
 		return nil
 	}
@@ -597,8 +587,8 @@ func checkCodexModel(model string) error {
 			available = append(available, m.Slug)
 		}
 	}
-	return fmt.Errorf("codex model %q is no longer in the Codex model catalog (%s); available: %s — update model under [codex] in limitping's config, or set it to \"\" to let limitping pick the cheapest one",
-		model, codexModelsCachePath(), strings.Join(available, ", "))
+	return fmt.Errorf("codex model %q is no longer in the Codex model catalog (%s); available: %s — update model under [[codex]] in limitping's config, or set it to \"\" to let limitping pick the cheapest one",
+		model, codexModelsCachePath(home), strings.Join(available, ", "))
 }
 
 // codexCatalogModel is one entry of the Codex CLI's cached model catalog.
@@ -614,8 +604,8 @@ type codexCatalogModel struct {
 
 // codexModelCatalog reads the models the Codex CLI last cached for this
 // account. It returns nil when the cache is missing or unparseable.
-func codexModelCatalog() []codexCatalogModel {
-	data, err := os.ReadFile(codexModelsCachePath())
+func codexModelCatalog(home string) []codexCatalogModel {
+	data, err := os.ReadFile(codexModelsCachePath(home))
 	if err != nil {
 		return nil
 	}
@@ -662,9 +652,9 @@ var codexBudgetMarkers = []string{"affordable", "cheap", "low cost", "low-cost",
 // furthest from its flagship. Returns "" when the catalog is unreadable or
 // nothing is recognizably the budget tier: guessing a model on price wording
 // that no longer exists would be worse than letting the CLI decide.
-func codexCheapestModel() string {
+func codexCheapestModel(home string) string {
 	best := codexCatalogModel{Priority: -1}
-	for _, m := range codexModelCatalog() {
+	for _, m := range codexModelCatalog(home) {
 		if !m.Listed || !codexIsBudgetModel(m) {
 			continue
 		}
@@ -751,7 +741,9 @@ func codexWindowAnchored(w codexWindow, now time.Time) bool {
 	return remaining < time.Duration(w.LimitWindowSeconds)*time.Second-codexAnchorSkew
 }
 
-func triggerCodex(ctx context.Context, cfg config.ProviderConfig, dryRun bool) (*TriggerResult, error) {
+func triggerCodex(ctx context.Context, account config.Account, dryRun bool) (*TriggerResult, error) {
+	cfg := account.ProviderConfig
+	home := account.CredentialDir
 	prompt := cfg.Prompt
 	if prompt == "" {
 		prompt = "ok"
@@ -777,7 +769,7 @@ func triggerCodex(ctx context.Context, cfg config.ProviderConfig, dryRun bool) (
 	if cfg.ReasoningEffort != "" {
 		args = append(args, "-c", "model_reasoning_effort="+cfg.ReasoningEffort)
 	}
-	model := codexPingModel(cfg.Model)
+	model := codexPingModel(cfg.Model, home)
 	if model != "" {
 		args = append(args, "-m", model)
 	}
@@ -787,7 +779,7 @@ func triggerCodex(ctx context.Context, cfg config.ProviderConfig, dryRun bool) (
 	if reported == "" {
 		// Nothing was pinned, so the CLI picks; report its choice rather than
 		// leaving the ping silent about what it spent quota on.
-		reported = codexCLIConfiguredModel()
+		reported = codexCLIConfiguredModel(home)
 	}
 	res := &TriggerResult{
 		Command: "codex " + shellJoin(args),
@@ -795,7 +787,7 @@ func triggerCodex(ctx context.Context, cfg config.ProviderConfig, dryRun bool) (
 	}
 	// Checked before the dry-run return too: a dry run that prints a command
 	// which cannot succeed is worse than no dry run.
-	if err := checkCodexModel(cfg.Model); err != nil {
+	if err := checkCodexModel(cfg.Model, home); err != nil {
 		return res, err
 	}
 	if dryRun {
@@ -804,6 +796,7 @@ func triggerCodex(ctx context.Context, cfg config.ProviderConfig, dryRun bool) (
 
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, "codex", args...)
+	cmd.Env = auth.CodexEnv(os.Environ(), home)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	// Left nil so the child reads /dev/null: given a prompt argument and an

@@ -169,10 +169,10 @@ func TestOpenCodeGoRunUsageWithoutStep(t *testing.T) {
 }
 
 func TestOpenCodeGoTriggerDryRun(t *testing.T) {
-	p := NewOpenCodeGo(config.ProviderConfig{
+	p := NewOpenCodeGo(testOpenCodeAccount(config.ProviderConfig{
 		Model:  "opencode-go/glm-5.3-flash",
 		Prompt: "ok",
-	})
+	}, "default"))
 	res, err := p.Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatalf("Trigger dry run: %v", err)

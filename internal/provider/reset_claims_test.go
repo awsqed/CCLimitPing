@@ -40,8 +40,8 @@ func useClaimsDir(t *testing.T) string {
 }
 
 func TestPendingClaimsRememberUntilSettled(t *testing.T) {
-	dir := useClaimsDir(t)
-	store := pendingClaims{provider: "claude"}
+	useClaimsDir(t)
+	store := pendingClaims{key: config.AccountKey{Kind: "claude", Name: "default"}}
 	now := time.Now()
 	claim := pendingClaim{Account: "org", ResetsLeft: 2, RequestID: "req-1", At: now}
 
@@ -52,7 +52,10 @@ func TestPendingClaimsRememberUntilSettled(t *testing.T) {
 	if !ok || got.RequestID != "req-1" || got.ResetsLeft != 2 {
 		t.Fatalf("lookup = %+v/%t, want the claim in doubt", got, ok)
 	}
-	path := filepath.Join(dir, "claude.json")
+	path, err := store.path()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if info, err := os.Stat(path); err != nil {
 		t.Fatal(err)
 	} else if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
@@ -82,7 +85,7 @@ func TestPendingClaimsRememberUntilSettled(t *testing.T) {
 
 func TestPendingClaimsLookupRejects(t *testing.T) {
 	useClaimsDir(t)
-	store := pendingClaims{provider: "claude"}
+	store := pendingClaims{key: config.AccountKey{Kind: "claude", Name: "default"}}
 	now := time.Now()
 	seed := func(key string, c pendingClaim) {
 		t.Helper()
@@ -113,10 +116,14 @@ func TestPendingClaimsSurviveAnUnreadableFile(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "codex.json"), []byte("{not json"), 0o600); err != nil {
+	codexStore := pendingClaims{key: config.AccountKey{Kind: "codex", Name: "default"}}
+	if err := os.MkdirAll(filepath.Join(dir, "codex", "acct-default"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	store := pendingClaims{provider: "codex"}
+	if err := os.WriteFile(filepath.Join(dir, "codex", "acct-default", "claims.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := codexStore
 	if _, ok := store.lookup("k", "", time.Now()); ok {
 		t.Fatal("a corrupt file yielded a claim")
 	}
@@ -145,18 +152,18 @@ func TestCodexRedeemRepeatsAnAttemptInDoubt(t *testing.T) {
 	})
 	credit := usage.ResetCredit{ID: "c1", Status: "available", ExpiresAt: time.Now().Add(time.Hour)}
 
-	_, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(), credit)
+	_, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(), credit)
 	if err == nil || !strings.Contains(err.Error(), "Trying again is safe") {
 		t.Fatalf("err = %v, want the attempt reported as in doubt", err)
 	}
 	// An outcome this version does not know settles nothing either.
-	if res, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(), credit); err != nil || res.Outcome != "brandNewOutcome" {
+	if res, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(), credit); err != nil || res.Outcome != "brandNewOutcome" {
 		t.Fatalf("outcome = %q (err %v), want the unknown code passed through", res, err)
 	}
-	if res, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(), credit); err != nil || res.Outcome != RedeemReset {
+	if res, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(), credit); err != nil || res.Outcome != RedeemReset {
 		t.Fatalf("outcome = %q (err %v)", res, err)
 	}
-	if _, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(), credit); err != nil {
+	if _, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(), credit); err != nil {
 		t.Fatal(err)
 	}
 	if keys[1] != keys[0] || keys[2] != keys[0] {
@@ -172,11 +179,39 @@ func TestCodexConsumeRefusedOverHTTPIsDefinite(t *testing.T) {
 	useTransport(t, func(req *http.Request) (*http.Response, error) {
 		return jsonResponse(req, http.StatusForbidden, `{"detail":"forbidden"}`), nil
 	})
-	_, err := NewCodex(config.ProviderConfig{}).RedeemResetCredit(context.Background(), usage.ResetCredit{ID: "c1"})
+	_, err := NewCodex(testCodexAccount(config.ProviderConfig{})).RedeemResetCredit(context.Background(), usage.ResetCredit{ID: "c1"})
 	if err == nil || !strings.Contains(err.Error(), "the redeem request returned HTTP 403") || strings.Contains(err.Error(), "usage endpoint") {
 		t.Fatalf("err = %v, want a refused redeem request", err)
 	}
-	if _, ok := (pendingClaims{provider: "codex"}).lookup(codexCreditKeyBase(usage.ResetCredit{ID: "c1"}), "account-123", time.Now()); ok {
+	if _, ok := (pendingClaims{key: config.AccountKey{Kind: "codex", Name: "default"}}).lookup(codexCreditKeyBase(usage.ResetCredit{ID: "c1"}), "account-123", time.Now()); ok {
 		t.Fatal("a refused request was recorded as in doubt")
+	}
+}
+
+func TestPendingClaimsAreSeparatePerAccount(t *testing.T) {
+	useClaimsDir(t)
+	now := time.Now()
+	a := pendingClaims{key: config.AccountKey{Kind: "claude", Name: "a"}}
+	b := pendingClaims{key: config.AccountKey{Kind: "claude", Name: "b"}}
+	claim := pendingClaim{Account: "org-a", RequestID: "req-a", At: now}
+	if err := a.settle("g", claim, claimInDoubt); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := a.lookup("g", "org-a", now); !ok || got.RequestID != "req-a" {
+		t.Fatalf("account a lookup = %+v/%t", got, ok)
+	}
+	if _, ok := b.lookup("g", "org-a", now); ok {
+		t.Fatal("account b saw account a's claim")
+	}
+	pa, err := a.path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, err := b.path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pa == pb {
+		t.Fatalf("accounts share a claims file: %s", pa)
 	}
 }

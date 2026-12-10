@@ -52,7 +52,7 @@ func TestCodexAutoRedeemRetriesARefusalUnderANewKey(t *testing.T) {
 		keys = append(keys, p.(map[string]string)["idempotencyKey"])
 		return json.RawMessage(`{"outcome":"nothingToReset"}`), nil
 	})
-	c := NewCodex(config.ProviderConfig{})
+	c := NewCodex(testCodexAccount(config.ProviderConfig{}))
 	u := &usage.Usage{
 		FiveHour: usage.Window{UsedPercent: 80},
 		ResetCredits: &usage.ResetCredits{Credits: []usage.ResetCredit{

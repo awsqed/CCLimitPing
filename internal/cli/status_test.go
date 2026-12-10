@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wavever/CCLimitPing/internal/config"
 	"github.com/wavever/CCLimitPing/internal/pricing"
 	"github.com/wavever/CCLimitPing/internal/provider"
 	"github.com/wavever/CCLimitPing/internal/spend"
@@ -23,18 +24,43 @@ import (
 // and without this the tests would read the developer's own — slow, and
 // different on every machine.
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "limitping-cli-test")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	// Background-watch tests re-exec this test binary as the detached watcher.
+	// In that mode, run the real CLI with the environment the parent selected
+	// instead of starting the test suite or rewriting XDG_CONFIG_HOME.
+	if os.Getenv("LIMITPING_TEST_RUN_CLI") == "1" {
+		root := newRootCmd()
+		root.SetArgs(os.Args[1:])
+		if err := root.Execute(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
 	}
-	os.Setenv("CLAUDE_CONFIG_DIR", dir)
-	os.Setenv("CODEX_HOME", dir)
-	// And limitping's own state, so the hook health check status runs sees no
-	// hooks rather than the developer's.
-	os.Setenv("XDG_CONFIG_HOME", dir)
-	code := m.Run()
-	os.RemoveAll(dir)
+
+	code := 0
+	if os.Getenv("LIMITPING_TEST_PRESERVE_ENV") != "1" {
+		dir, err := os.MkdirTemp("", "limitping-cli-test")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Setenv("CLAUDE_CONFIG_DIR", dir)
+		os.Setenv("CODEX_HOME", dir)
+		// Native stores that ignore CLAUDE_CONFIG_DIR/CODEX_HOME still fall back
+		// to the home directory; keep every per-user location inside the temp dir.
+		os.Setenv("HOME", dir)
+		os.Setenv("USERPROFILE", dir)
+		// And limitping's own state, so the hook health check status runs sees no
+		// hooks rather than the developer's.
+		os.Setenv("XDG_CONFIG_HOME", dir)
+		os.Setenv("XDG_DATA_HOME", dir)
+		os.Setenv("XDG_CACHE_HOME", dir)
+		os.Setenv("XDG_STATE_HOME", dir)
+		code = m.Run()
+		os.RemoveAll(dir)
+	} else {
+		code = m.Run()
+	}
 	os.Exit(code)
 }
 
@@ -46,7 +72,7 @@ func TestRunStatusShowsProgressOnlyWhileReading(t *testing.T) {
 		name:  "codex",
 		usage: &usage.Usage{Provider: "codex"},
 		onRead: func() {
-			if progress.String() != "Fetching codex usage..." {
+			if progress.String() != "Fetching codex:default usage..." {
 				t.Fatalf("progress output during ReadUsage = %q, want the fetching message", progress.String())
 			}
 		},
@@ -56,10 +82,10 @@ func TestRunStatusShowsProgressOnlyWhileReading(t *testing.T) {
 		t.Fatalf("runStatus() error = %v", err)
 	}
 	// Once the usage is in, the line is erased so the result takes its place.
-	if got := progress.String(); got != "Fetching codex usage..."+eraseLine {
+	if got := progress.String(); got != "Fetching codex:default usage..."+eraseLine {
 		t.Fatalf("progress output = %q, want the fetching message erased", got)
 	}
-	if !strings.Contains(out.String(), "codex\n") {
+	if !strings.Contains(out.String(), "codex:default\n") {
 		t.Fatalf("status output = %q, want provider usage", out.String())
 	}
 }
@@ -174,7 +200,7 @@ func TestPrintUsageCanShowRemainingPercent(t *testing.T) {
 		Weekly:   usage.Window{UsedPercent: 15},
 	}
 
-	printUsage(&out, enText, u, false, "remaining", nil)
+	printUsage(&out, enText, u, statusAccount(u), false, "remaining", nil)
 
 	got := out.String()
 	if !strings.Contains(got, "99.0% remaining") || !strings.Contains(got, "85.0% remaining") {
@@ -194,7 +220,7 @@ func TestPrintUsageMarksMissingWindowNotEnforced(t *testing.T) {
 		},
 	}
 
-	printUsage(&out, enText, u, false, "used", nil)
+	printUsage(&out, enText, u, statusAccount(u), false, "used", nil)
 
 	got := out.String()
 	if !strings.Contains(got, "5h     not currently enforced") {
@@ -215,10 +241,10 @@ func TestPrintUsageShowsMonthlyWindow(t *testing.T) {
 		Monthly:  usage.Window{UsedPercent: 4, ResetsAt: time.Now().Add(28 * 24 * time.Hour)},
 	}
 
-	printUsage(&out, enText, u, false, "used", nil)
+	printUsage(&out, enText, u, statusAccount(u), false, "used", nil)
 
 	got := out.String()
-	for _, want := range []string{"opencode-go (Go)", "  5h     [", "  weekly [", "  monthly [", "4.0% used"} {
+	for _, want := range []string{"opencode-go:default (Go)", "  5h     [", "  weekly [", "  monthly [", "4.0% used"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("status output = %q, want it to contain %q", got, want)
 		}
@@ -230,7 +256,7 @@ func TestStatusJSONIncludesMonthlyWindow(t *testing.T) {
 		Provider: "opencode-go",
 		Monthly:  usage.Window{UsedPercent: 4, ResetsAt: time.Now().Add(28 * 24 * time.Hour)},
 	}
-	s := newStatusJSON(u, false, nil)
+	s := newStatusJSON(u, statusAccount(u), false, nil)
 	if s.Monthly == nil || s.Monthly.UsedPercent != 4 {
 		t.Fatalf("monthly = %+v, want 4%%", s.Monthly)
 	}
@@ -262,7 +288,7 @@ func TestPrintUsageRendersChinese(t *testing.T) {
 		},
 	}
 
-	printUsage(&out, zhText, u, false, "used", nil)
+	printUsage(&out, zhText, u, statusAccount(u), false, "used", nil)
 
 	got := out.String()
 	for _, want := range []string{
@@ -297,7 +323,7 @@ func TestPrintUsageIncludesResetCredits(t *testing.T) {
 		},
 	}
 
-	printUsage(&out, enText, u, false, "used", nil)
+	printUsage(&out, enText, u, statusAccount(u), false, "used", nil)
 
 	got := out.String()
 	if !strings.Contains(got, "reset credits 1 reset available") || !strings.Contains(got, "available") {
@@ -321,7 +347,7 @@ func TestPrintUsageOmitsResetCreditsWhenNoneAvailable(t *testing.T) {
 	}
 	for name, text := range map[string]cliText{"en": enText, "zh": zhText} {
 		var out bytes.Buffer
-		printUsage(&out, text, u, false, "used", nil)
+		printUsage(&out, text, u, statusAccount(u), false, "used", nil)
 		if got := out.String(); strings.Contains(got, "reset credits") || strings.Contains(got, "重置券") || strings.Contains(got, "Opus 5.5 launch") {
 			t.Fatalf("%s status output = %q, want no reset-credit block", name, got)
 		}
@@ -337,12 +363,12 @@ func TestPrintUsageSaysWhyResetCardsAreWithheld(t *testing.T) {
 	} {
 		u := &usage.Usage{Provider: "claude", ResetCredits: &usage.ResetCredits{UnavailableReason: reason}}
 		var out bytes.Buffer
-		printUsage(&out, enText, u, false, "used", nil)
+		printUsage(&out, enText, u, statusAccount(u), false, "used", nil)
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("status output = %q, want it to contain %q", out.String(), want)
 		}
 		var zh bytes.Buffer
-		printUsage(&zh, zhText, u, false, "used", nil)
+		printUsage(&zh, zhText, u, statusAccount(u), false, "used", nil)
 		if !strings.Contains(zh.String(), reason) {
 			t.Fatalf("zh status output = %q, want the reason", zh.String())
 		}
@@ -352,15 +378,15 @@ func TestPrintUsageSaysWhyResetCardsAreWithheld(t *testing.T) {
 func TestPrintUsageVerboseSaysTheCardsCouldNotBeRead(t *testing.T) {
 	u := &usage.Usage{Provider: "claude", ResetCreditsError: errors.New("the reset-card request was refused")}
 	var quiet, verbose bytes.Buffer
-	printUsage(&quiet, enText, u, false, "used", nil)
-	printUsage(&verbose, enText, u, true, "used", nil)
+	printUsage(&quiet, enText, u, statusAccount(u), false, "used", nil)
+	printUsage(&verbose, enText, u, statusAccount(u), true, "used", nil)
 	if strings.Contains(quiet.String(), "could not be read") {
 		t.Fatalf("status output = %q, want the read failure only under -v", quiet.String())
 	}
 	if !strings.Contains(verbose.String(), "reset credits could not be read: the reset-card request was refused") {
 		t.Fatalf("status -v output = %q, want the read failure", verbose.String())
 	}
-	j := newStatusJSON(u, false, nil)
+	j := newStatusJSON(u, statusAccount(u), false, nil)
 	if j.ResetCreditsError == "" {
 		t.Fatal("status --json dropped the read failure")
 	}
@@ -413,7 +439,7 @@ func TestPrintUsageDescribesClaudeResetCards(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			var out bytes.Buffer
-			printUsage(&out, tc.text, u, false, "used", nil)
+			printUsage(&out, tc.text, u, statusAccount(u), false, "used", nil)
 			got := out.String()
 			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
@@ -436,7 +462,7 @@ func TestStatusJSONCarriesClaudeResetCardDetails(t *testing.T) {
 			Left: 1, Total: 1, Clears: []string{usage.ClearsFiveHour, usage.ClearsWeekly},
 		}},
 	}}
-	raw, err := json.Marshal(newStatusJSON(u, false, nil))
+	raw, err := json.Marshal(newStatusJSON(u, statusAccount(u), false, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +480,7 @@ func TestPrintUsageShowsTodaysTokensAndCost(t *testing.T) {
 	var out bytes.Buffer
 	u := &usage.Usage{Provider: "claude", FiveHour: usage.Window{UsedPercent: 12}}
 
-	printUsage(&out, enText, u, false, "used", &testSummary)
+	printUsage(&out, enText, u, statusAccount(u), false, "used", &testSummary)
 
 	got := out.String()
 	for _, want := range []string{
@@ -475,7 +501,7 @@ func TestPrintUsageBreaksTodayDownWhenVerbose(t *testing.T) {
 	var out bytes.Buffer
 	u := &usage.Usage{Provider: "claude"}
 
-	printUsage(&out, enText, u, true, "used", &testSummary)
+	printUsage(&out, enText, u, statusAccount(u), true, "used", &testSummary)
 
 	got := out.String()
 	for _, want := range []string{
@@ -498,8 +524,8 @@ func TestPrintUsageOmitsTodayWithoutLocalTranscripts(t *testing.T) {
 
 	// The CLI has never run on this machine: "0 tokens" would claim a quiet day
 	// that limitping has no way to know about.
-	printUsage(&out, enText, u, false, "used", &spend.Summary{Today: spend.Period{Provider: "claude"}})
-	printUsage(&out, enText, u, false, "used", nil)
+	printUsage(&out, enText, u, statusAccount(u), false, "used", &spend.Summary{Today: spend.Period{Provider: "claude"}})
+	printUsage(&out, enText, u, statusAccount(u), false, "used", nil)
 
 	if got := out.String(); strings.Contains(got, "today") || strings.Contains(got, "month") {
 		t.Fatalf("status output = %q, want no spend lines without local data", got)
@@ -510,7 +536,7 @@ func TestPrintUsageRendersTodayInChinese(t *testing.T) {
 	var out bytes.Buffer
 	u := &usage.Usage{Provider: "claude"}
 
-	printUsage(&out, zhText, u, true, "used", &testSummary)
+	printUsage(&out, zhText, u, statusAccount(u), true, "used", &testSummary)
 
 	got := out.String()
 	for _, want := range []string{
@@ -551,7 +577,7 @@ func TestNewSpendJSONCarriesTheBucketsAndFlagsAPartialCost(t *testing.T) {
 }
 
 func TestNewStatusJSONReportsTodayWeekAndMonth(t *testing.T) {
-	got := newStatusJSON(&usage.Usage{Provider: "claude"}, false, &testSummary)
+	got := newStatusJSON(&usage.Usage{Provider: "claude"}, statusAccount(&usage.Usage{Provider: "claude"}), false, &testSummary)
 	if got.Today == nil || got.Week == nil || got.Month == nil {
 		t.Fatalf("status = %+v, want today, week and month", got)
 	}
@@ -565,7 +591,7 @@ func TestNewStatusJSONReportsTodayWeekAndMonth(t *testing.T) {
 	if got.Week.CostUSD != 42.5 || got.Month.TotalTokens != 81_400_000 {
 		t.Fatalf("week = %+v, month = %+v, want their own totals", got.Week, got.Month)
 	}
-	if empty := newStatusJSON(&usage.Usage{Provider: "claude"}, false, nil); empty.Today != nil || empty.Week != nil || empty.Month != nil {
+	if empty := newStatusJSON(&usage.Usage{Provider: "claude"}, statusAccount(&usage.Usage{Provider: "claude"}), false, nil); empty.Today != nil || empty.Week != nil || empty.Month != nil {
 		t.Fatalf("status = %+v, want no spend without a local read", empty)
 	}
 }
@@ -663,8 +689,12 @@ type fakeStatusProvider struct {
 	onRead func()
 }
 
-func (f fakeStatusProvider) Name() string {
-	return f.name
+func statusAccount(u *usage.Usage) config.Account {
+	return config.Account{Key: config.AccountKey{Kind: u.Provider, Name: "default"}}
+}
+
+func (f fakeStatusProvider) Account() config.Account {
+	return config.Account{Key: config.AccountKey{Kind: f.name, Name: "default"}}
 }
 
 func (f fakeStatusProvider) ReadUsage(context.Context) (*usage.Usage, error) {
@@ -710,5 +740,21 @@ func TestFmtWindowAndResetCreditCarryTheZone(t *testing.T) {
 	credit := usage.ResetCredit{Status: "available", ExpiresAt: time.Now().Add(10 * 24 * time.Hour)}
 	if got := resetCreditLine(enText, credit); !strings.Contains(got, zone) {
 		t.Fatalf("credit line = %q, want the zone %q on the expiry", got, zone)
+	}
+}
+
+func TestStatusJSONCarriesTheAccountNameAndID(t *testing.T) {
+	account := config.Account{Key: config.AccountKey{Kind: "codex", Name: "work"}}
+	u := &usage.Usage{Provider: "codex", Plan: "plus", FiveHour: usage.Window{UsedPercent: 42}}
+	raw, err := json.Marshal(newStatusJSON(u, account, false, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["provider"] != "codex" || got["account"] != "work" || got["id"] != "codex:work" {
+		t.Fatalf("json = %s, want provider/account/id codex/work/codex:work", raw)
 	}
 }

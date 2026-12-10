@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/wavever/CCLimitPing/internal/auth"
 )
 
 // codexRolloutTTL bounds how stale a rollout may be and still count as a live
@@ -29,11 +27,7 @@ const codexRolloutTTL = 10 * time.Minute
 // runs `codex exec --ephemeral`, which writes no rollout, so it can never count
 // as one. Any problem reading the logs reads as "not busy": the scheduler then
 // pings, which is what it did before this check existed.
-func codexBusySession(now time.Time) (string, bool) {
-	home, err := auth.CodexHome()
-	if err != nil {
-		return "", false
-	}
+func codexBusySession(home string, now time.Time) (string, bool) {
 	return codexBusyRollout(filepath.Join(home, "sessions"), now)
 }
 

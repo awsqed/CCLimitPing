@@ -23,12 +23,12 @@ func (h CodexHook) Runs() bool { return h.TrustStatus == "trusted" || h.TrustSta
 // CodexHooks asks Codex's app-server which hooks it has loaded for the user,
 // with their trust state, so the answer is Codex's own rather than a guess at
 // how it hashes hooks.json.
-func CodexHooks(ctx context.Context) ([]CodexHook, error) {
-	home, err := os.UserHomeDir()
+func CodexHooks(ctx context.Context, home string) ([]CodexHook, error) {
+	cwd, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
-	result, err := codexAppServerCall(ctx, "hooks/list", map[string]any{"cwds": []string{home}})
+	result, err := codexAppServerCall(ctx, home, "hooks/list", map[string]any{"cwds": []string{cwd}})
 	if err != nil {
 		return nil, err
 	}

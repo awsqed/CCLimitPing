@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/wavever/CCLimitPing/internal/auth"
 )
 
 // Codex's app-server is the JSON-RPC protocol the Codex IDE extension and
@@ -57,8 +60,9 @@ type codexRPCMessage struct {
 // runCodexAppServer starts `codex app-server`, performs the initialize
 // handshake, sends method with params and returns the result. Notifications the
 // server pushes meanwhile are skipped.
-func runCodexAppServer(ctx context.Context, method string, params any) (json.RawMessage, error) {
+func runCodexAppServer(ctx context.Context, home, method string, params any) (json.RawMessage, error) {
 	cmd := exec.CommandContext(ctx, "codex", "app-server")
+	cmd.Env = auth.CodexEnv(os.Environ(), home)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 2 * time.Second
 	stdin, err := cmd.StdinPipe()

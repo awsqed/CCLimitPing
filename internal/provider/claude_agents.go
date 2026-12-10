@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"time"
+
+	"github.com/wavever/CCLimitPing/internal/auth"
 )
 
 // ClaudeSession is one live Claude Code session as `claude agents --json`
@@ -25,18 +28,20 @@ func (s ClaudeSession) Busy() bool { return s.Status == "busy" }
 const claudeAgentsTimeout = 5 * time.Second
 
 // claudeAgentsOutput runs `claude agents --json`; tests swap it for a fake.
-var claudeAgentsOutput = func(ctx context.Context) ([]byte, error) {
+var claudeAgentsOutput = func(ctx context.Context, loc auth.ClaudeLocation) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, claudeAgentsTimeout)
 	defer cancel()
-	return exec.CommandContext(ctx, "claude", "agents", "--json").Output()
+	cmd := exec.CommandContext(ctx, "claude", "agents", "--json")
+	cmd.Env = auth.ClaudeEnv(os.Environ(), loc)
+	return cmd.Output()
 }
 
 // ClaudeSessions lists the live Claude Code sessions. It is Claude Code's own
 // account of which sessions are running a turn, so unlike a process scan it
 // neither mistakes an idle REPL for a busy one nor counts unrelated programs
 // built on the agent SDK. Claude Code releases without the command fail here.
-func ClaudeSessions(ctx context.Context) ([]ClaudeSession, error) {
-	out, err := claudeAgentsOutput(ctx)
+func ClaudeSessions(ctx context.Context, loc auth.ClaudeLocation) ([]ClaudeSession, error) {
+	out, err := claudeAgentsOutput(ctx, loc)
 	if err != nil {
 		return nil, fmt.Errorf("claude agents --json: %w", err)
 	}

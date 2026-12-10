@@ -35,18 +35,23 @@ func newStatusCmd() *cobra.Command {
 		Long:    text.statusLong,
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			name, err := selectorFrom(cmd, nil)
+			if err != nil {
+				return err
+			}
 			cfg, err := config.Load()
 			if err != nil {
 				return err
 			}
-			providers := enabledProviders(cfg)
-			if len(providers) == 0 {
-				return fmt.Errorf("no providers enabled in config")
+			providers, err := selectProviders(cfg, name)
+			if err != nil {
+				return err
 			}
 			return runStatus(cmd.Context(), cmd.OutOrStdout(), transientProgress(cmd.ErrOrStderr()), text, providers, verbose, jsonOut, cfg.UsageDisplay, true)
 		},
 	}
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, text.statusVerboseFlag)
+	cmd.Flags().String(providerFlagName, "", text.providerFlag)
 	cmd.Flags().BoolVar(&jsonOut, "json", false, text.statusJSONFlag)
 	return cmd
 }
@@ -64,14 +69,16 @@ func runStatus(ctx context.Context, out, progress io.Writer, text cliText, provi
 	failed := 0
 	entries := make([]statusJSON, 0, len(providers))
 	for _, p := range providers {
+		a := p.Account()
+		id := a.Key.String()
 		// Started first and collected last: reading the month's transcripts is
 		// pure local I/O, so it rides along with the network round trip instead
 		// of adding to it.
 		spendCh := make(chan *spend.Summary, 1)
-		go func() { spendCh <- localSpend(ctx, p.Name()) }()
+		go func() { spendCh <- localSpend(ctx, a) }()
 
 		if text.statusFetchingFmt != "" {
-			fmt.Fprintf(progress, text.statusFetchingFmt, p.Name())
+			fmt.Fprintf(progress, text.statusFetchingFmt, id)
 		}
 		read := p.ReadUsage
 		if withResetCredits {
@@ -88,19 +95,19 @@ func runStatus(ctx context.Context, out, progress io.Writer, text cliText, provi
 		if err != nil {
 			failed++
 			if jsonOut {
-				entries = append(entries, statusJSON{Provider: p.Name(), Error: err.Error()})
+				entries = append(entries, statusJSON{Provider: a.Key.Kind, Account: a.Key.Name, ID: id, Error: err.Error()})
 				continue
 			}
-			fmt.Fprintf(out, text.statusErrorFmt, p.Name(), localizedProviderError(text, err))
+			fmt.Fprintf(out, text.statusErrorFmt, id, localizedProviderError(text, err))
 			continue
 		}
 		if jsonOut {
-			entries = append(entries, newStatusJSON(u, verbose, sum))
+			entries = append(entries, newStatusJSON(u, a, verbose, sum))
 			continue
 		}
-		printUsageBody(out, text, u, verbose, display, sum)
+		printUsageBody(out, text, u, a, verbose, display, sum)
 		// Inside the provider's block, so status and ping render it alike.
-		fmt.Fprint(out, hooksAdvice(text, p.Name()))
+		fmt.Fprint(out, hooksAdvice(text, a))
 		fmt.Fprintln(out)
 	}
 	if jsonOut {
@@ -142,6 +149,8 @@ func localizedProviderError(text cliText, err error) string {
 // scripts that consume this output.
 type statusJSON struct {
 	Provider     string            `json:"provider"`
+	Account      string            `json:"account"`
+	ID           string            `json:"id"`
 	Plan         string            `json:"plan,omitempty"`
 	FiveHour     *windowJSON       `json:"five_hour,omitempty"`
 	Weekly       *windowJSON       `json:"weekly,omitempty"`
@@ -231,9 +240,11 @@ type spendModelJSON struct {
 	CostUSD     float64 `json:"cost_usd"`
 }
 
-func newStatusJSON(u *usage.Usage, verbose bool, sum *spend.Summary) statusJSON {
+func newStatusJSON(u *usage.Usage, account config.Account, verbose bool, sum *spend.Summary) statusJSON {
 	s := statusJSON{
-		Provider:     u.Provider,
+		Provider:     account.Key.Kind,
+		Account:      account.Key.Name,
+		ID:           account.Key.String(),
 		Plan:         u.Plan,
 		LimitReached: u.LimitReached,
 	}
@@ -360,20 +371,20 @@ func timeJSON(t time.Time) string {
 }
 
 // printUsage renders one provider's block, closed by a blank line.
-func printUsage(out io.Writer, text cliText, u *usage.Usage, verbose bool, display string, sum *spend.Summary) {
-	printUsageBody(out, text, u, verbose, display, sum)
+func printUsage(out io.Writer, text cliText, u *usage.Usage, account config.Account, verbose bool, display string, sum *spend.Summary) {
+	printUsageBody(out, text, u, account, verbose, display, sum)
 	fmt.Fprintln(out)
 }
 
 // printUsageBody is printUsage without the closing blank line, for callers that
 // add lines of their own to the block.
-func printUsageBody(out io.Writer, text cliText, u *usage.Usage, verbose bool, display string, sum *spend.Summary) {
+func printUsageBody(out io.Writer, text cliText, u *usage.Usage, account config.Account, verbose bool, display string, sum *spend.Summary) {
 	display = normalizeUsageDisplay(display)
 	plan := u.Plan
 	if plan != "" {
 		plan = " (" + plan + ")"
 	}
-	fmt.Fprintf(out, "%s%s\n", u.Provider, plan)
+	fmt.Fprintf(out, "%s%s\n", account.Key.String(), plan)
 	fmt.Fprintf(out, text.statusFiveHourLineFmt, fmtWindow(text, u.FiveHour, display))
 	fmt.Fprintf(out, text.statusWeeklyLineFmt, fmtWindow(text, u.Weekly, display))
 	if !u.Monthly.Missing() {
@@ -404,10 +415,10 @@ func printUsageBody(out io.Writer, text cliText, u *usage.Usage, verbose bool, d
 // localSpend reads what the provider's local CLI sessions consumed today, this
 // week and this month. It is a best-effort extra: a transcript that cannot be
 // read costs the lines, never the status command.
-func localSpend(ctx context.Context, name string) *spend.Summary {
+func localSpend(ctx context.Context, account config.Account) *spend.Summary {
 	ctx, cancel := context.WithTimeout(ctx, spendTimeout)
 	defer cancel()
-	sum, err := spend.Summarize(ctx, name, time.Now())
+	sum, err := spend.Summarize(ctx, account.Key.Kind, account.CredentialDir, time.Now())
 	if err != nil && sum.Month.Empty() && sum.Week.Empty() {
 		return nil
 	}

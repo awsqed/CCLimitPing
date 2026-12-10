@@ -21,14 +21,21 @@ Claude Code 和 Codex 的订阅限额按 **5 小时滚动窗口**(外加周限�
 `limitping` 会读取每个 Provider 的重置时间,并在窗口翻篇后通过官方 CLI 发一条极小请求。
 你可以手动 `ping` 一次,也可以让 `watch` 前台守护,或者用 `bg start` 脱离终端在后台常驻。
 
+同一 Provider 类型可以配置多个登录。每个账户都有 ID,例如 `claude:work`;所有命令都接受
+这样的 ID,因此多份订阅可以并排监测。只有一个登录时,它就是 `claude:default`
+(或 `codex:default`),除了登录本身不需要任何额外配置。
+
 ```
-claude  ✓ pinged (6.6s)
-codex   ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
+claude:default ✓ pinged (6.6s)
+codex:default ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
 ```
 
 ## 亮点
 
 - 在窗口安全重置后立即 ping,让 5 小时窗口连续接上,不被空档拖偏。
+- 同一 Provider 可以并排运行多个登录:每个 `[[claude]]` / `[[codex]]` /
+  `[[opencode_go]]` 表就是一个账户,各自拥有独立的凭据目录、ID(`claude:work`)、
+  用量、状态、钩子与监听锁。
 - 支持多种运行方式:手动 `ping`、前台 `watch`,或用 `bg start` 后台常驻;配套
   `bg status`、`bg logs -f`、`bg stop` 管理。
 - `status` / `bg status` 会展示 5h 与周用量、重置倒计时以及后台监听状态。
@@ -36,7 +43,7 @@ codex   ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
   这是百分比永远给不出的那个数字。
 - 通过只读用量端点读取状态,通过官方 Claude Code / Codex CLI 触发窗口,复用已有登录态。
 - 通过 CLI 钩子识别正在进行中的 Claude/Codex 会话,不会打断本来就要自己起算窗口的会话。
-- 自动续跑挂起的任务:`limitping continue <provider>` 代理官方 CLI,在 5h 限额恢复的
+- 自动续跑挂起的任务:`limitping continue <selector>` 代理官方 CLI,在 5h 限额恢复的
   瞬间自动输入续跑消息,让整夜的任务不用一直停在限额处等你回来。
 - 在重置卡过期前用掉它 —— 包括 Codex 重置卡和 Claude 重置卡(Anthropic 不定期发放的
   一次性额度重置,例如新模型发布时):`status` 会列出它们,`limitping redeem` 手动兑换;
@@ -71,6 +78,9 @@ limitping bg logs -f
 | **Codex** | `…/backend-api/wham/usage` | `codex exec --ephemeral` | OAuth(`~/.codex/auth.json`) |
 | **OpenCode Go** | `opencode --standalone api experimental.usage.limits` | `opencode --standalone run` | opencode CLI 登录(`opencode auth login`) |
 
+表中每一行是一种 Provider 类型。该类型的每个账户都通过 `credential_dir` 指定自己的
+登录来读取用量和触发窗口。
+
 ## 工作原理
 
 两件事职责完全分离:
@@ -82,13 +92,14 @@ limitping bg logs -f
 
 当 `watch` 发现 5h 窗口已经重置时,会先检查是否有 Claude/Codex 会话正处于对话进行中。
 如果有,`limitping` 会等待并重新读取用量,而不是自己发 ping,因为这个会话的下一次模型
-请求会自然起算新窗口。这个检查依赖 [CLI 钩子](#活跃会话检测钩子)(安装脚本会自动装好);
-未安装钩子时,Claude 改用 Claude Code 自己的会话列表(`claude agents --json`)判断,Codex 改用
-它自己的会话日志(`~/.codex/sessions` 下最后一轮仍未结束的 rollout)判断(绝不靠扫描进程来猜)。
+请求会自然起算新窗口。这个检查依赖 [CLI 钩子](#活跃会话检测钩子)(安装脚本会为原生登录
+装好)。没有钩子时,Claude 账户没有活跃任务信号;Codex 改用该账户 `sessions/` 目录下
+最后一轮仍未结束的 rollout 判断(绝不靠扫描进程来猜)。
 
-- **Claude**:用 macOS 钥匙串(`Claude Code-credentials`)或 `~/.claude/.credentials.json`
-  (设置了 `CLAUDE_CONFIG_DIR` 时与 Claude Code 一样改用该目录)里的 OAuth token,读
-  `GET https://api.anthropic.com/api/oauth/usage`。触发使用带
+- **Claude**:用账户凭据存储里的 OAuth token 读
+  `GET https://api.anthropic.com/api/oauth/usage`:macOS 钥匙串
+  (`Claude Code-credentials`;显式目录使用按路径派生的钥匙串项)或
+  `<credential_dir>/.credentials.json`(默认 `~/.claude`)。触发使用带
   TTY 的交互式 `claude "<prompt>"` 会话,因此在 headless print 命令改走 Agent
   SDK/API credits 后仍会起算 Claude 订阅窗口。ping 尽量精简:用独立的 `--session-id`
   运行、结束后删除其会话记录(以前每次 ping 都会在 `claude --resume` 里留下一条 "."
@@ -100,7 +111,7 @@ limitping bg logs -f
   如果用量端点返回语义不明的
   429,limitping 会调用免费且不创建 Message 的 token-counting 端点,区分真实的
   端点限流与 Claude Code 订阅访问被禁用。
-- **Codex**:用 `~/.codex/auth.json` 里的 OAuth token,读
+- **Codex**:用账户 `CODEX_HOME`(默认 `~/.codex`)下 `auth.json` 里的 OAuth token,读
   `GET https://chatgpt.com/backend-api/wham/usage`。触发执行
   `codex exec --ephemeral --json "<prompt>"`。ping 之所以走 headless,就是为了
   `--ephemeral`:交互式 CLI 没有办法不落盘会话,所以以前每次 ping 都会在
@@ -116,8 +127,10 @@ limitping bg logs -f
   limitping 先生成,所以事后可以删掉合成会话;`step_finish` 事件带着这次 ping 的
   token 和费用。ping 使用独立项目和独立配置,并禁掉全部工具,免得用户的 AGENTS.md
   把一次请求变成一串工具调用。任何付费 Go 模型都会起算窗口,默认选月额度较大的那个,
-  免得吃掉稀缺模型的限额。先 `opencode auth login`,再在配置里设
-  `[opencode_go] enabled = true`;CLI 和订阅都是可选的,所以它默认关闭。
+  免得吃掉稀缺模型的限额。先 `opencode auth login`,再在某个 `[[opencode_go]]` 表上设
+  `enabled = true`;CLI 和订阅都是可选的,所以它默认关闭。目前只有原生登录(单条、
+  不设 `credential_dir`)可用:在 CLI 登录隔离验证完成前,显式 OpenCode Go 凭据目录
+  已被禁用。
 
 Claude/Codex 的 token 直接复用官方工具(无需另外登录),遇到 401 会自动刷新。
 OpenCode Go 同样复用 `opencode` CLI 保存的凭据,包括它自己的 OAuth 刷新。
@@ -194,36 +207,50 @@ go install github.com/wavever/CCLimitPing/cmd/limitping@latest
 go build -o bin/limitping ./cmd/limitping
 ```
 
-你启用的每个 Provider 各自需要凭据:登录好的 `claude` / `codex` / `opencode` CLI。
+每个账户读取自己的 CLI 登录:由 `credential_dir` 指定的目录,或者未设置时该类型的原生
+`~/.claude` / `~/.codex` 登录。每个账户按下面的方式登录一次,目录与 `credential_dir`
+保持一致:
+
+```sh
+CLAUDE_CONFIG_DIR=/path/to/claude-work claude
+CODEX_HOME=/path/to/codex-work codex login
+XDG_DATA_HOME=/path/to/opencode-work opencode auth login  # 显式目录目前被禁用
+```
+
+limitping 本身从不读取 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 或 `XDG_DATA_HOME`:它们只用于
+告诉 CLI 登录到哪里。所有命令使用的都是配置里的 `credential_dir`。(在登录隔离验证完成前,
+显式 OpenCode 目录会被拒绝 —— 见 [账户限制](#账户限制)。)
 
 ## 使用
 
 ```sh
 limitping config init          # 生成 ~/.config/limitping/config.toml
 limitping status               # 5h/周 用量 + 重置倒计时 + 今日/本周/本月 token(简称: s)
-limitping status --json        # 以 JSON 输出每个 Provider 的用量(便于脚本处理)
+limitping status --provider claude:work  # 只看一个账户
+limitping status --json        # 以 JSON 输出每个账户的用量(便于脚本处理)
 limitping status -v            # 额外打印分模型明细和原始 JSON
-limitping ping                 # 立即触发所有已启用的 Provider(简称: p)
-limitping ping claude          # 只触发 Claude
-limitping ping codex           # 只触发 Codex
+limitping ping                 # 立即触发所有已启用的账户(简称: p)
+limitping ping claude          # 所有 Claude 账户
+limitping ping claude:work     # 指定一个账户
 limitping ping --dry-run       # 只打印将执行的命令,不真正发送
 limitping watch                # 前台守护:在每个窗口重置时自动 ping(简称: w)
-limitping watch claude         # 只监测某一个 Provider(claude|codex|opencode-go)
+limitping watch claude         # 监测所有 Claude 账户(claude|codex|opencode-go)
+limitping watch codex:work     # 监测一个账户
 limitping watch --live         # 可选:显示实时心电图状态行
 limitping watch --dry-run      # 只记录何时会触发,不真正发送
 limitping schedule codex --at 05:00 --at 13:00  # 按每日指定时间 ping
 limitping schedule --every 5h  # 按固定间隔 ping,不跟随重置时间
 limitping redeem --dry-run     # 查看会用掉哪一张重置卡
-limitping redeem claude        # 立即使用一张 Claude 重置卡(不可撤销;claude|codex;
+limitping redeem claude:work   # 立即使用一张 Claude 重置卡(不可撤销;claude|codex;
                                # 窗口用量不到一半时会拒绝,加 --force 强制)
-limitping continue codex       # 代理 CLI;5h 限额恢复时自动续跑任务
-limitping continue codex --yolo             # Provider 后面的参数原样透传
-limitping continue claude --dangerously-skip-permissions
+limitping continue codex:work  # 代理 CLI;5h 限额恢复时自动续跑任务
+limitping continue codex:work --yolo        # 选择器后面的参数原样透传
+limitping continue claude:default --dangerously-skip-permissions
 limitping bg start             # 在后台运行 watch,释放终端
 limitping bg status            # 是否在运行?用量与下次 ping 时间(等同于 limitping bg)
 limitping bg logs -f           # 持续查看后台监听的日志
 limitping bg stop              # 停止后台监听
-limitping hooks install        # 安装活跃会话检测钩子(claude|codex|all)
+limitping hooks install        # 为所有账户安装活跃会话检测钩子
 limitping hooks uninstall      # 移除这些钩子
 limitping hooks status         # 检查是否已安装、是否最新、(Codex)是否已信任
 limitping version              # 打印版本号(简称: v、ver)
@@ -233,6 +260,32 @@ limitping uninstall            # 删除 limitping 以及配置/缓存(简称: rm
 
 配置命令也支持简称:`limitping c i` 等同于 `config init`, `limitping c p` 等同于
 `config path`。
+
+### 账户与选择器
+
+Provider 的**类型**(kind)是 `claude`、`codex` 或 `opencode-go`。每个配置的登录都是一个
+账户,ID 为 `kind:name`(`claude:work`、`codex:default`、`opencode-go:personal`)。
+`opencode_go` 只是 TOML 键名;命令、ID 与状态路径都使用 `opencode-go`。
+
+所有针对账户的命令都接受一个选择器,可以放在位置参数,也可以用 `--provider`:
+
+| 选择器 | 含义 |
+|---|---|
+| 省略或 `all` | 所有已启用的账户 |
+| `claude` | 该类型的所有已配置 Claude 账户,包括已禁用的 |
+| `claude:work` | 恰好这一个账户,即使已禁用 |
+
+`status` 不接受位置参数,请改用 `--provider`。其他命令两种形式都可以;同时使用、或
+`--provider` 为空都是错误。不支持逗号列表,也不做大小写折叠。`all` 只有作为完整选择器时
+才是保留词,所以 `claude:all` 是普通账户名。
+
+文本输出、错误、ping 行和 schedule 公告都会写出完整 ID,因此 `status` 的每个块以
+`claude:default` 开头,而不是 `claude`。
+
+`redeem` 只选择 Claude/Codex 账户,且每次最多花掉一张重置卡。不带选择器时会考虑所有已启用
+的 Claude/Codex 账户;如果其中不止一个持有可兑换的重置卡,它会列出 ID 并要求你指定一个
+(`--force` 不能绕过)。`continue` 只接受一个 Claude/Codex 账户:只有该类型只配置了一个
+条目时才能用裸类型名,否则请写 `kind:name`;`all` 会被拒绝。
 
 ### 命令简称
 
@@ -264,10 +317,10 @@ token 数和等价 API 费用,数据来自 `codex exec --json`;Claude 仍用交�
 提供可靠的逐次 machine-readable 用量,所以只显示耗时:
 
 ```
-claude  → claude --model haiku --session-id 6f1c2a9e-4b7d-4e2a-9c31-0d5e8f7a1b23 --settings "{\"disableAllHooks\":true,\"promptSuggestionEnabled\":false}" --strict-mcp-config --tools "" -- .
-claude  ✓ pinged (6.6s)
-codex   → codex exec --ephemeral --json --skip-git-repo-check --disable hooks --sandbox read-only -c model_reasoning_effort=low -m gpt-5.6-luna ok
-codex   ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
+claude:default → claude --model haiku --session-id 6f1c2a9e-4b7d-4e2a-9c31-0d5e8f7a1b23 --settings "{\"disableAllHooks\":true,\"promptSuggestionEnabled\":false}" --strict-mcp-config --tools "" -- .
+claude:default ✓ pinged (6.6s)
+codex:default → codex exec --ephemeral --json --skip-git-repo-check --disable hooks --sandbox read-only -c model_reasoning_effort=low -m gpt-5.6-luna ok
+codex:default ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
 ```
 
 `ping` 和 `watch` 日志始终会显示模型。极少数情况下 limitping 选不出来(磁盘上没有模型
@@ -275,7 +328,7 @@ codex   ✓ pinged (14s, 19,426 tokens (in 19,414 / out 12), $0.0023)
 这样仍然能看清这次 ping 消耗在哪个模型上:
 
 ```
-codex   → codex exec --ephemeral --json … -c model_reasoning_effort=low ok  (模型: gpt-5.6-sol)
+codex:default → codex exec --ephemeral --json … -c model_reasoning_effort=low ok  (模型: gpt-5.6-sol)
 ```
 
 ping 结束时会把被 ping 的 Provider 的窗口状态一并打印出来(和 `status` 相同)——
@@ -285,14 +338,14 @@ ping 结束时会把被 ping 的 Provider 的窗口状态一并打印出来(和 
 `status` 示例:
 
 ```
-claude
+claude:default
   5h     [█████░░░░░]  51.0% 已用  3h14m 后重置 (周日 00:10 UTC+8)
   周     [█████░░░░░]  54.0% 已用  7h04m 后重置 (周日 04:00 UTC+8)
   今日   55.0M token  ≈ $41.03
   本周   310.4M token  ≈ $198.72
   本月   1.02B token  ≈ $684.15
 
-codex (plus)
+codex:default (plus)
   5h     当前未生效
   周     [████░░░░░░]  37.0% 已用  111h57m 后重置 (周四 12:53 UTC+8)
   今日   20.5M token  ≈ $10.06
@@ -301,6 +354,8 @@ codex (plus)
   重置券 1 张可用
     - 可用，发放于 06-17 17:38，有效期至 07-17 17:38 UTC+8 (剩 24d6h)
 ```
+
+每个块都以账户的完整 ID 标注。
 
 (中文环境下输出为中文;英文环境保持 `used` / `resets in` 等英文措辞。)
 
@@ -312,12 +367,12 @@ codex (plus)
 百分比回答不了的问题——本机从本地零点、本周一、本月 1 日起到底用掉了多少 token、
 按官方 API 价折算值多少钱(也就是订阅帮你省下了多少)——由 `今日`、`本周`、`本月`
 这三行给出。它们是自然日/周/月,不是 Provider 的 5h/周滚动窗口。用量接口只返回百分比,
-所以 token 数来自 CLI 自己写在磁盘上的会话记录(`~/.claude/projects`、
-`~/.codex/sessions`,并遵循 `$CLAUDE_CONFIG_DIR` / `$CODEX_HOME`),和 ccusage、
-CodexBar 的数据源一致;价格用的是 limitping 早已为 `ping` 缓存的
-[LiteLLM](https://github.com/BerriAI/litellm) 价格表。全程本地只读,不上传任何内容,
-并且与用量请求并发执行;一次扫描本月的会话记录即可得出三个时段,且只打开时段开始后
-写过的文件。
+所以 token 数来自 CLI 自己写在磁盘上的会话记录(每个 Claude 账户凭据目录下的
+`projects/`,每个 Codex 账户凭据目录下的 `sessions/`;绝不读取环境里的
+`$CLAUDE_CONFIG_DIR` 或 `$CODEX_HOME`),和 ccusage、CodexBar 的数据源一致;价格用的是
+limitping 早已为 `ping` 缓存的 [LiteLLM](https://github.com/BerriAI/litellm) 价格表。
+全程本地只读,不上传任何内容,并且与用量请求并发执行;一次扫描本月的会话记录即可得出
+三个时段,且只打开时段开始后写过的文件。
 
 两点需要知道:一是**只统计本机**——在别的机器或网页版里跑的会话不会留下本地记录,
 也就不会被计入;二是**费用是估算**——订阅本身并不按 token 计费。如果某个模型太新、
@@ -342,10 +397,11 @@ Anthropic 有该档位的模型为 200K)时,整次请求都按长上下文费率
 如果某个 Provider 的 CLI 从没在本机跑过,这几行会整体省略——此时保持沉默才是诚实的,
 显示 `0 token` 反而像是在说“这个月没用”。
 
-`status --json` 以 JSON 数组返回相同数据(每个 Provider 一个对象),便于脚本和
-看板消费。进度提示会被抑制,以保证 stdout 是单个合法 JSON;读取失败的 Provider
-会变成 `{"provider": "...", "error": "..."}`,且命令以非零码退出。加上 `-v` 可在
-`raw` 字段内嵌入各 Provider 的原始响应。
+`status --json` 以 JSON 数组返回相同数据(每个账户一个对象),便于脚本和看板消费。
+每个对象都带 `provider`(类型)、`account`(名称)和 `id`(`kind:name`)。进度提示会被
+抑制,以保证 stdout 是单个合法 JSON;读取失败的账户会变成
+`{"provider": "...", "account": "...", "id": "...", "error": "..."}`,且命令以非零码
+退出。加上 `-v` 可在 `raw` 字段内嵌入各账户的原始响应。
 
 若某个 Provider 在本机完全没有会话记录,`today`、`week`、`month` 会被整体省略;
 存在时,每项都带 `start`(时段的第一个本地日期;`today` 同时保留原来的 `date`),
@@ -368,6 +424,8 @@ Anthropic 有该档位的模型为 200K)时,整次请求都按长上下文费率
 [
   {
     "provider": "codex",
+    "account": "default",
+    "id": "codex:default",
     "plan": "plus",
     "five_hour": {
       "used_percent": 24,
@@ -454,10 +512,13 @@ weekly_threshold = 0.99   # 周用量 >= 此值(0..1)就跳过 ping,直到周窗
 reset_buffer     = "10s"  # 到达重置时刻后再等这么久才 ping(确保窗口已翻篇)
 notify           = true   # 在 ping/跳过/失败 时弹 macOS 通知
 usage_display    = "used" # 文本状态显示 "used" 或 "remaining"
-align_start      = ""     # 全局 RFC3339 锚点;对未单独设置的 Provider 生效
-active_hours     = ""     # 全局本地时间段;对未单独设置的 Provider 生效
+align_start      = ""     # 全局 RFC3339 锚点;对未单独设置的账户生效
+active_hours     = ""     # 全局本地时间段;对未单独设置的账户生效
 
-[claude]
+# 每个登录一张表。同类型有多个账户时重复这张表。
+[[claude]]
+# name = "default"                          # 该类型只有一个条目时可省略
+# credential_dir = "/home/you/.claude-work" # 绝对路径;留空 = 原生 ~/.claude 登录
 enabled    = true
 prompt     = "."
 model      = "haiku"      # 最便宜的档位;触发并不需要 SOTA 模型
@@ -465,8 +526,11 @@ extra_args = []           # 额外 Claude CLI 参数;print/headless-only 参数�
 align_start = ""          # 可选 RFC3339:首个窗口的相位锚点;留空 = 继承全局
 active_hours = ""         # 只在此本地时间段内 ping,例如 "07:00-22:00";留空 = 继承全局
 continue_prompt = "continue"  # continue 在 5h 恢复时注入的消息;留空 = "continue"
+auto_redeem = false       # 让 watch/continue 用掉临近过期的重置卡
 
-[codex]
+[[codex]]
+# name = "default"
+# credential_dir = "/home/you/.codex-work"  # 留空 = 原生 ~/.codex 登录
 enabled          = true
 prompt           = "ok"
 model            = ""     # 留空 = 自动选择你的套餐里最便宜的模型
@@ -475,8 +539,11 @@ extra_args       = []     # 额外 Codex CLI 参数;--json 等 exec-only 参数�
 align_start      = ""
 active_hours     = ""     # 只在此本地时间段内 ping,例如 "07:00-22:00";留空 = 继承全局
 continue_prompt  = "continue"  # continue 在 5h 恢复时注入的消息;留空 = "continue"
+auto_redeem      = false  # 让 watch/continue 用掉临近过期的重置券
 
-[opencode_go]
+[[opencode_go]]
+# name = "default"
+# credential_dir = ""     # 目前必须留空:显式目录已被禁用
 enabled     = false        # 默认关闭:需要 opencode CLI 登录到 Go 工作区
 prompt      = "Do not perform any work. Reply with exactly: OK"
 model       = "opencode-go/deepseek-v4.1-flash"  # 任何付费 Go 模型都会起算窗口
@@ -492,14 +559,89 @@ active_hours = "07:00-22:00"  # 可选:只在此本地时间段内开启窗口(�
   也会恢复 ping;用 `limitping redeem` 兑换的话,1 分钟内就会唤醒 watch。
 - **`reset_buffer`** —— 在窗口重置时刻之后再等待多久才 ping,确保窗口确实已翻篇。
 - **`usage_display`** —— 文本 `status` / `bg status` 使用已用百分比还是剩余百分比。
-- **`align_start`**(全局与每个 Provider)—— 固定窗口相位:设为一个未来的 RFC3339
+- **`align_start`**(全局与每个账户)—— 固定窗口相位:设为一个未来的 RFC3339
   时间,把第一次 ping 推迟到那时;之后窗口每 ~5h 自动接龙。顶层值是所有未单独设置
-  `align_start` 的 Provider 的兜底值。
-- **`active_hours`**(全局与每个 Provider)—— 只在此本地时间段内开启窗口,例如
+  `align_start` 的账户的兜底值。
+- **`active_hours`**(全局与每个账户)—— 只在此本地时间段内开启窗口,例如
   `"07:00-22:00"`(含开始、不含结束)。时间段外 `watch` / `bg` 会等到下一次开始,
   因此 17:00 的窗口跑到 22:00,下一次 ping 在次日 07:00。顶层值是所有未单独设置
-  `active_hours` 的 Provider 的兜底值;全部留空表示全天。
+  `active_hours` 的账户的兜底值;全部留空表示全天。
   使用本地时区,例如 `TZ=Asia/Ho_Chi_Minh`;可与 `align_start` 同时使用。
+
+### 账户
+
+每个 `[[claude]]`、`[[codex]]`、`[[opencode_go]]` 表就是一个登录。只有一个条目时可以
+省略 `name`,它会变成 `default` —— 所以上面的示例是 `claude:default`、`codex:default`
+和 `opencode-go:default`。同一类型有两个或更多条目时,每个条目都需要唯一的 `name` 和绝对
+路径的 `credential_dir`;名称只能用小写字母、数字、`_` 和 `-`,以字母或数字开头,最长
+32 个字符。
+
+`credential_dir` 是该登录自己的 CLI 目录,例如 `~/.claude-work`(Claude)、
+`~/.codex-work`(Codex)或 `~/.local/share/opencode-work`(OpenCode Go 的
+`XDG_DATA_HOME`)。清理路径后同类型内必须唯一:两个条目不能指向同一目录,同类型的两个
+账户也不能通过软链共享同一个凭据或钩子文件。目录尚不存在也可以。单条目留空表示使用该类型
+的原生登录(`~/.claude` / `~/.codex`;OpenCode Go 使用继承的数据目录)。
+
+每个条目都从该类型的内置默认值开始:新增第二个 Claude 账户不会复制第一个账户的设置,
+已禁用的条目仍会校验。只有全局 `align_start` 和 `active_hours` 会被继承 —— 账户自己
+留空时生效;其他字段不会从同类型的其他条目继承。省略 `[[kind]]` 表会保留内置的单条目
+(`claude`、`codex` 启用,`opencode_go` 关闭)。
+
+要创建登录,在登录时把 CLI 指向同一目录;三条命令见[安装](#安装)。
+
+在 macOS 上,由普通 `claude` / `codex` 创建的登录请让 `credential_dir` 留空:Claude 的
+默认钥匙串项(`Claude Code-credentials`)属于原生存储。显式目录使用按该路径派生的钥匙串
+服务,limitping 绝不会为它回退到默认服务;明文 `.credentials.json` 也只从所选目录读取。
+登录后再改 `credential_dir` 会指向另一个凭据存储,请先在那里登录。
+
+### 账户限制
+
+- **OpenCode Go 的显式目录目前被禁用。** 只有原生单例登录可用;选择带 `credential_dir`
+  的账户会失败:`<id>: explicit OpenCode Go credential directories are disabled until
+  CLI login isolation is verified`。
+- **Claude Code 的 `CLAUDE_CONFIG_DIR` 无法隔离无钥匙串的 Console 登录。** Anthropic
+  把这类凭据放在配置目录之外,两个这样的登录无法靠 `credential_dir` 分开;多账户场景不
+  支持 keyless Console 账户。
+- **Claude 的活跃会话检测依赖钩子。** 对每个 Claude 账户,`watch` 只能从该账户的钩子
+  得知正在进行的对话。没装钩子就没有活跃任务信号,可能在你工作时 ping;不会改用
+  Claude Code 自己的会话列表。
+- **旧版单登录状态会被忽略。** 早期版本留下的 nudge 和 activity 文件不会被读取、改名或
+  删除。
+- **每个账户保持在订阅登录上。** 不要通过 `extra_args` 或 CLI 设置把已配置账户改走 API
+  key 或其他后端:limitping 假定该账户使用订阅,否则会读错用量或花错额度。
+- **每条命令只操作一个账户。** `continue` 只代理一个账户,`redeem` 每次最多用一张重置
+  卡(见[账户与选择器](#账户与选择器))。
+
+### 从单登录配置迁移
+
+旧的 `[claude]` / `[codex]` / `[opencode_go]` 表会被直接拒绝,而不是猜测:
+
+```
+parsing <path>: [claude] is no longer supported; change it to [[claude]] and add name = "default" (set credential_dir if you used a custom CLI directory)
+```
+
+迁移步骤:
+
+1. 停掉所有监听:`limitping bg stop`,并对前台的 `watch` 按 Ctrl-C。旧版本留下的监听
+   不持有账户锁,所以它会和新监听一起继续 ping。
+2. 把每个 Provider 表头改成数组:`[claude]` 变成 `[[claude]]`,其他同理。单账户可以
+   省略 `name`(会成为 `default`),但显式写 `name = "default"` 更清楚。
+3. 如果登录原本在 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 或 `XDG_DATA_HOME` 指定的目录
+   里,把 `credential_dir` 设为那个确切路径。limitping 运行时不再读取这些环境变量。
+   (OpenCode Go 目前不能使用显式目录;保留它的原生单例登录。)
+4. 用 `limitping status` 检查;每个块都标注新的 ID(`claude:default`,……)。
+5. 用 `limitping hooks install` 重新安装钩子,它会把每个已配置账户里旧的裸类型条目
+   替换为按账户的条目。
+6. 旧的 `nudge/<kind>` 和 `activity/<kind>` 状态可以丢弃:新版本不会读取它们。
+
+**不要**丢弃尚未解决的重置券记录后再兑换一次。新版本读取
+`reset-claims/<kind>/acct-<name>/claims.json`;旧的 `reset-claims/<kind>.json` 会被
+忽略,丢掉它再兑换可能多花掉一张重置卡。在对账完成前请关闭 `auto_redeem`,也不要手动
+`limitping redeem`;或者在所有使用过该登录的客户端都已停止时,只把同一登录的
+`reset-claims/<kind>.json` 移到 `reset-claims/<kind>/acct-<name>/claims.json`。
+
+重命名账户会开启新的状态命名空间(activity、claims、nudge、continue 日志、监听锁),
+所以请在无进行中任务时操作;未解决的重置券不会跟随新名称。
 
 ### 为什么用便宜模型
 
@@ -516,29 +658,36 @@ active_hours = "07:00-22:00"  # 可选:只在此本地时间段内开启窗口(�
 
 Claude/Codex 运行时都拿不到每个模型的价格(Anthropic 本地价格缓存是空的;Codex 的模型
 缓存没有价格字段),所以这里用"最便宜模型"作为合理默认,而不是实时查价。需要的话可按
-Provider 覆盖 `model`。
+账户覆盖 `model`。
 
 ### 活跃会话检测(钩子)
 
 窗口重置时,`watch` 会避免在你正干活时发 ping——你那一轮对话本身就会起算下一个窗口。
-这依赖 **CLI 钩子**,安装脚本会自动帮你装好。如果没装钩子,Claude 会改用 Claude Code 自己的
-会话列表(`claude agents --json`,对话进行中的会话标为 `busy`);Codex 则改用它自己的会话日志:
-`~/.codex/sessions` 下 10 分钟内写过、且最后一个 `task_started` 之后还没有 `task_complete` 或
-`turn_aborted` 的 rollout。`limitping` 绝不靠扫描进程来猜。
+对 **Claude** 来说这完全依赖 **CLI 钩子**:没装钩子时,该账户没有活跃任务信号,可能会在
+你工作时 ping。**Codex** 还会回退到自己的会话日志:该账户 `sessions/` 目录下 10 分钟内
+写过、且最后一个 `task_started` 之后还没有 `task_complete` 或 `turn_aborted` 的 rollout。
+`limitping` 绝不靠扫描进程来猜。
 
-安装脚本会自动执行;手动(重新)安装:
+钩子按账户生效。不带选择器时,`hooks install` / `uninstall` / `status` 会作用于所有已配置
+的 Claude 和 Codex 账户(包括已禁用的);裸类型选择该类型的所有账户,`kind:name` 选择
+一个:
 
 ```sh
-limitping hooks install        # 两个 Provider 都装(或 limitping hooks install claude)
+limitping hooks install              # 所有已配置的 Claude/Codex 账户
+limitping hooks install codex:work   # 一个账户
+limitping hooks install claude       # 所有 Claude 账户
 ```
 
-这会把 limitping 的钩子写入 `~/.claude/settings.json` 和 `~/.codex/hooks.json`(设置了
-`CLAUDE_CONFIG_DIR` / `CODEX_HOME` 时写到对应目录;保留你已有的配置,并写入 `.bak` 备份)。
-钩子会在 `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `SessionEnd`,以及
-不经过 `Stop` 就结束一轮对话的事件 —— Claude 的 `StopFailure`(API 错误如触顶结束了这一轮)
-和 Codex 的 `Interrupt` —— 时调用隐藏命令 `limitping hook <provider>`,把会话是否处于
-对话进行中记录到 `~/.config/limitping/activity/`。`limitping upgrade` 会重新注册这些钩子,
-新版本依赖的新事件会自动补上。
+每个账户的 limitping 钩子写入该登录自己的 `settings.json`(Claude)或 `hooks.json`
+(Codex),位于其 `credential_dir` 内——原生存储即 `~/.claude` / `~/.codex`。你已有的
+配置会保留,同时写入 `.bak` 备份;只会替换或移除 limitping 自己的钩子。钩子在
+`UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `SessionEnd`,以及不经过
+`Stop` 就结束一轮对话的事件——Claude 的 `StopFailure`(API 错误如触顶结束了这一轮)和
+Codex 的 `Interrupt`——时调用隐藏命令 `limitping hook <kind:name>`,把该账户是否有会话
+处于对话进行中记录到 `~/.config/limitping/activity/<kind>/acct-<name>/`。
+`limitping upgrade` 会重新注册这些钩子,新版本依赖的新事件会自动补上。安装脚本只在原生
+`~/.claude` / `~/.codex` 目录存在时执行安装钩子的步骤,但一旦执行就会为该类型的所有已配置
+账户注册;如果跳过了这一步或之后新增了账户,请运行 `limitping hooks install`。
 
 ```sh
 limitping hooks status         # 是否已安装?是否最新?(Codex)是否已信任?
@@ -548,9 +697,9 @@ limitping hooks status         # 是否已安装?是否最新?(Codex)是否已�
 
 > [!NOTE]
 > Claude Code 会自动加载钩子,无需操作。**Codex** 对自定义命令钩子要求一次性信任:
-> 在 Codex 中运行一次 `/hooks` 启用即可(新版本新增的钩子也需要再信任一次;
-> `limitping hooks status` 会列出 Codex 尚未信任的钩子)。之后用 `limitping hooks uninstall`
-> 全部移除(`limitping uninstall` 也会自动清理)。
+> 为每个 Codex 账户在 Codex 中运行一次 `/hooks` 启用即可(新版本新增的钩子也需要再信任
+> 一次;`limitping hooks status` 会列出尚未信任钩子的 Codex 账户)。之后用
+> `limitping hooks uninstall` 全部移除(`limitping uninstall` 也会自动清理)。
 
 ## 定时 ping
 
@@ -580,9 +729,23 @@ limitping bg stop           # 停止
 ```
 
 `watch` 默认使用低功耗日志输出;如果需要前台实时心电图状态行,可加 `--live`。
-`bg start` 支持与 `watch` 相同的可选 `[provider]` 参数和 `--dry-run` 选项。同一时间只会
-运行一个监听(前台或后台),后台输出写入 `~/.config/limitping/bg.log`(遵循 `$XDG_CONFIG_HOME`)。该进程
-会脱离到独立会话,关闭终端后依然存活——但**开机不会自启**。
+`bg start` 支持与 `watch` 相同的可选选择器和 `--dry-run` 选项,后台输出写入
+`~/.config/limitping/bg.log`(遵循 `$XDG_CONFIG_HOME`)。该进程会脱离到独立会话,关闭
+终端后依然存活——但**开机不会自启**。
+
+监听按账户加锁,而不是一把全局锁:前台 `watch` 和 `bg` 监听可以同时运行,只要它们选择的
+账户不重叠。同一账户的第二个监听会被拒绝,并给出账户 ID、持有者 PID 和启动时间;
+`--dry-run` 也会取得同样的锁。锁文件位于 `<config dir>/<kind>/acct-<name>/watch.lock`:
+这是不会被删除的 OS 锁(其中的 JSON 只作诊断),一次选择要么取得每个账户的锁,要么一个
+都不取。`ping`、`schedule`、`continue` 和 `redeem` 不取得监听锁。
+
+`bg` 本身在每个配置目录只有一个托管任务:`bg start` 在另一个后台监听运行时拒绝启动,
+请先停掉它。`bg.json` 记录解析后的账户 ID 和各自的凭据存储。`bg status` 会报告这些已
+记录的 ID;配置中已删除的账户标记为 `<id>: removed from config`,凭据目录已改变的账户
+标记为 `<id>: credential store changed; restart background watch`(在重启前跳过其用量和
+下次 ping)。旧版本写下的 `bg.json` 只有选择器:`bg status` 会显示该选择器,任务仍可停止。
+`bg stop` 最多等待 5 秒让进程退出,然后报告
+`background watch pid <pid> did not exit within 5s; state retained`。
 
 如需在 macOS 上**开机自启**,请改用 `launchd` 服务。创建
 `~/Library/LaunchAgents/com.limitping.watch.plist`:
@@ -613,17 +776,19 @@ launchctl load ~/Library/LaunchAgents/com.limitping.watch.plist
 ## 自动续跑挂起的任务
 
 `watch` 和 `bg` 能让窗口链保持接龙,但它们不会去恢复一个已经停在 5h 限额处的任务。
-`limitping continue <provider>` 可以:它通过 PTY 启动 Provider 真正的交互式 CLI,把你的
+`limitping continue <selector>` 可以:它通过 PTY 启动 Provider 真正的交互式 CLI,把你的
 终端原样透传,你照常使用 Codex / Claude Code。它在后台监测用量,当 5h 限额(曾打满)
 恢复的瞬间,把续跑消息输入到会话里,让长任务自己接着跑,而不是一直停在限额处等你回来。
+它只接受一个 Claude 或 Codex 账户:只有该类型只配置了一个条目时才能用裸类型名,否则
+请写账户名(`continue codex:work`);`all` 会被拒绝。
 
 ```sh
 limitping continue codex                       # 照常使用 Codex;恢复时自动续跑
-limitping continue codex --yolo                # Provider 后面的参数原样透传给 CLI
-limitping continue claude --dangerously-skip-permissions
+limitping continue codex:work --yolo           # 选择器后面的参数原样透传给 CLI
+limitping continue claude:default --dangerously-skip-permissions
 ```
 
-- 续跑消息取配置中各 Provider 的 `continue_prompt`(默认 `"continue"`,可改成如
+- 续跑消息取该账户的 `continue_prompt`(默认 `"continue"`,可改成如
   `"继续任务"`)。退出请用该 CLI 自带的退出方式。
 - 只在真正的恢复边沿注入:5h 窗口曾打满(或端点报告 `limit_reached`,或 CLI 打印过
   限额消息)且随后明确重置,同时周窗口也未耗尽(按 `weekly_threshold`,含 credits)——
@@ -631,8 +796,11 @@ limitping continue claude --dangerously-skip-permissions
 - 新版 Claude Code 能在限额重置后自己续跑任务(`/config` 中的 "Continue automatically at
   usage limit",默认开启)。`continue claude` 会让它先来:恢复时最多等 90 秒,看 Claude Code
   是否宣布续跑或已开始这一轮,只有没有时才输入续跑消息 —— 任务不会被续两次,旧版
-  Claude Code 也照样能续上。
-- 诊断时间线写入 `~/.config/limitping/continue.log`(超过 1 MB 轮转为 `continue.log.1`)。
+  Claude Code 也照样能续上。对显式设置 `credential_dir` 的账户,只使用 PTY 代理得到的
+  已续跑/已拒绝信号;原生存储的账户还会查询 `claude agents --json`,并精确匹配子进程 PID。
+- 诊断时间线按账户写入
+  `~/.config/limitping/continue/<kind>/acct-<name>/continue.log`(超过 1 MB 轮转为
+  `continue.log.1`)。
 - 目前仅支持 Unix(需要 PTY);在 Windows 上该命令会提示暂不支持。
 
 ## 成本与注意事项
@@ -643,13 +811,13 @@ limitping continue claude --dangerously-skip-permissions
   成本很小但非零。
 - **用量端点是非官方接口**,可能变更;它们都是只读的,并按 Provider 隔离,方便单独热修。
 - 以 macOS 为主:钥匙串读取和通知仅限 macOS。Codex 的 `auth.json` 跨平台;Claude
-  在 Linux 上用 `~/.claude/.credentials.json`;非 macOS 上通知为空操作。
+  在 Linux 上使用账户目录中的明文 `.credentials.json`;非 macOS 上通知为空操作。
 
 ## 目录结构
 
 ```
 cmd/limitping            CLI 入口
-internal/config          TOML 配置
+internal/config          TOML 配置(Provider 账户数组)
 internal/usage           归一化的用量模型
 internal/auth            Claude(钥匙串)+ Codex(auth.json)token
 internal/provider        各 Provider 的 ReadUsage(端点)+ Trigger(CLI)

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,6 +30,26 @@ const (
 	// open without a steady 2Hz wakeup when the daemon is sleeping for hours.
 	bgLogFollowInitialPoll = 500 * time.Millisecond
 	bgLogFollowMaxPoll     = 2 * time.Second
+
+	// bgStartTimeout bounds the parent's wait for the detached watcher to
+	// publish readiness, and the child's wait for the commit byte.
+	bgStartTimeout = 5 * time.Second
+	// bgCommitCutoff is strictly shorter than bgStartTimeout. The parent must
+	// finish persisting bg.json and commit within this window after it first
+	// observes readiness, leaving the child time to act before its own 5s
+	// commit wait expires.
+	bgCommitCutoff = 4 * time.Second
+	// bgTestMetadataDelayEnv delays the parent's bg.json write in tests, so the
+	// commit cutoff can be exercised deterministically.
+	bgTestMetadataDelayEnv = "LIMITPING_TEST_BG_METADATA_DELAY"
+	// bgStopTimeout bounds how long stop waits for a watcher to exit.
+	bgStopTimeout       = 5 * time.Second
+	bgStopPollInterval  = 100 * time.Millisecond
+	bgCommitByte        = 0x01
+	bgStartDirName      = "bg-start"
+	bgReadyName         = "ready.json"
+	bgStartDirFlagName  = "bg-start-dir"
+	bgReadyPollInterval = 20 * time.Millisecond
 )
 
 // The background command runs `watch` as a detached process so a 5h window chain
@@ -49,10 +70,100 @@ const (
 // bgState is the persisted record of the background watcher.
 type bgState struct {
 	PID       int       `json:"pid"`
-	Provider  string    `json:"provider"` // all|claude|codex
+	Provider  string    `json:"provider"` // all|claude|codex|opencode-go|kind:name
 	DryRun    bool      `json:"dry_run"`
 	StartedAt time.Time `json:"started_at"`
 	LogPath   string    `json:"log_path"`
+	// Accounts is the ordered full-ID snapshot of the selection at start.
+	// Legacy state written before multi-account support has none.
+	Accounts []string `json:"accounts,omitempty"`
+	// AccountStores is the credential-store snapshot used to detect a config
+	// change that makes the running watcher's view stale.
+	AccountStores []bgAccountStore `json:"account_stores,omitempty"`
+}
+
+// bgAccountStore is one account's identity and credential store as seen when
+// the background watcher started.
+type bgAccountStore struct {
+	ID            string `json:"id"`
+	CredentialDir string `json:"credential_dir"`
+	DefaultStore  bool   `json:"default_store"`
+}
+
+// bgReady is the detached watcher's startup reply. Exactly one of Error or the
+// PID/account snapshot is published.
+type bgReady struct {
+	PID      int              `json:"pid"`
+	Accounts []bgAccountStore `json:"accounts,omitempty"`
+	Error    string           `json:"error,omitempty"`
+}
+
+type bgWatcherState int
+
+const (
+	bgWatcherAlive bgWatcherState = iota
+	bgWatcherStale
+	bgWatcherHeldElsewhere
+)
+
+// bgWatcherStatus is the identity-checked view of a persisted bgState. For
+// new-format state the account watch locks prove identity; ownerPID is the
+// process holding a mismatched lock when it could be read.
+type bgWatcherStatus struct {
+	state      bgWatcherState
+	ownerPID   int
+	ownerKnown bool
+}
+
+// inspectBgWatcher decides whether the recorded watcher is alive. New-format
+// records (with Accounts) are alive only when an account watch lock is held and
+// its metadata names the recorded PID: a bare PID is not proof, and an exited
+// but unreaped process can keep a PID technically "alive". Legacy records
+// without Accounts keep the old PID check.
+func inspectBgWatcher(st bgState) (bgWatcherStatus, error) {
+	if len(st.Accounts) == 0 {
+		if processAlive(st.PID) {
+			return bgWatcherStatus{state: bgWatcherAlive}, nil
+		}
+		return bgWatcherStatus{state: bgWatcherStale}, nil
+	}
+
+	var heldElsewhere bgWatcherStatus
+	for _, id := range st.Accounts {
+		key, err := config.ParseAccountKey(id)
+		if err != nil {
+			continue
+		}
+		probe, err := probeWatchLock(key)
+		if err != nil {
+			return bgWatcherStatus{}, err
+		}
+		if !probe.held {
+			continue
+		}
+		if probe.ownerOK && probe.owner.PID == st.PID {
+			return bgWatcherStatus{state: bgWatcherAlive}, nil
+		}
+		if heldElsewhere.state != bgWatcherHeldElsewhere {
+			heldElsewhere = bgWatcherStatus{
+				state:      bgWatcherHeldElsewhere,
+				ownerPID:   probe.owner.PID,
+				ownerKnown: probe.ownerOK,
+			}
+		}
+	}
+	if heldElsewhere.state == bgWatcherHeldElsewhere {
+		return heldElsewhere, nil
+	}
+	return bgWatcherStatus{state: bgWatcherStale}, nil
+}
+
+func bgHeldElsewhereError(st bgState, status bgWatcherStatus) error {
+	text := localizedText()
+	if status.ownerKnown {
+		return fmt.Errorf(text.bgLockedElsewhereFmt, st.PID, status.ownerPID)
+	}
+	return fmt.Errorf(text.bgLockedElsewhereUnknownFmt, st.PID)
 }
 
 type bgPingStatus string
@@ -102,15 +213,19 @@ func newBgStartCmd() *cobra.Command {
 	var dryRun bool
 	text := localizedText()
 	cmd := &cobra.Command{
-		Use:       "start [provider]",
-		Short:     text.bgStartShort,
-		Long:      text.bgStartLong,
-		Args:      cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs),
-		ValidArgs: []string{"claude", "codex", "opencode-go", "all"},
+		Use:   "start [selector]",
+		Short: text.bgStartShort,
+		Long:  text.bgStartLong,
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runBgStart(cmd.OutOrStdout(), argOrAll(args), dryRun)
+			name, err := selectorFrom(cmd, args)
+			if err != nil {
+				return err
+			}
+			return runBgStart(cmd.Context(), cmd.OutOrStdout(), name, dryRun)
 		},
 	}
+	cmd.Flags().String(providerFlagName, "", text.providerFlag)
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, text.watchDryRunFlag)
 	return cmd
 }
@@ -157,28 +272,52 @@ func newBgLogsCmd() *cobra.Command {
 }
 
 // runBgStart launches `limitping watch` detached from the terminal.
-func runBgStart(out io.Writer, provider string, dryRun bool) error {
+func runBgStart(ctx context.Context, out io.Writer, provider string, dryRun bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Validate the provider selection up front so a misconfiguration fails here,
 	// visibly, rather than silently in the detached log.
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	if _, err := selectTargets(cfg, provider); err != nil {
+	targets, err := selectTargets(cfg, provider)
+	if err != nil {
 		return err
 	}
+	stores := accountStoresForTargets(targets)
+	ids := accountIDs(stores)
 
-	if st, ok := readBgState(); ok && processAlive(st.PID) {
-		return fmt.Errorf("background watch already running (pid %d); stop it first with `%s bg stop`", st.PID, invokedName())
+	releaseLock, err := acquireBgLifecycleLock()
+	if err != nil {
+		return err
 	}
-	if st, ok := activeWatchLock(); ok {
-		return watchAlreadyRunningError(st)
+	defer releaseLock()
+
+	if st, ok := readBgState(); ok {
+		status, err := inspectBgWatcher(st)
+		if err != nil {
+			return err
+		}
+		switch status.state {
+		case bgWatcherAlive:
+			return fmt.Errorf("background watch already running (pid %d); stop it first with `%s bg stop`", st.PID, invokedName())
+		case bgWatcherHeldElsewhere:
+			return bgHeldElsewhereError(st, status)
+		default:
+			// Stale metadata is cleared only here and in `bg stop`, under bg.lock.
+			_ = removeBgState()
+		}
 	}
 
 	dir, err := config.Dir()
 	if err != nil {
 		return err
 	}
+	// The config dir lives under the user profile. On Windows it inherits that
+	// profile's ACL, and 0700 is a no-op there; we intentionally rely on the
+	// profile ACL rather than adding custom ACL code.
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -188,6 +327,17 @@ func runBgStart(out io.Writer, provider string, dryRun bool) error {
 		return fmt.Errorf("opening log %s: %w", logPath, err)
 	}
 	defer logFile.Close()
+
+	startRoot := filepath.Join(dir, bgStartDirName)
+	if err := os.MkdirAll(startRoot, 0o700); err != nil {
+		return fmt.Errorf("creating background start directory: %w", err)
+	}
+	_ = os.Chmod(startRoot, 0o700)
+	txnDir, err := os.MkdirTemp(startRoot, "txn-")
+	if err != nil {
+		return fmt.Errorf("creating background start transaction: %w", err)
+	}
+	defer os.RemoveAll(txnDir)
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -200,40 +350,238 @@ func runBgStart(out io.Writer, provider string, dryRun bool) error {
 	if dryRun {
 		childArgs = append(childArgs, "--dry-run")
 	}
+	childArgs = append(childArgs, "--"+bgStartDirFlagName, txnDir)
+
+	commitR, commitW, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("creating background start pipe: %w", err)
+	}
 
 	child := exec.Command(exe, childArgs...)
-	child.Stdin = nil // /dev/null
+	child.Stdin = commitR // the commit byte arrives on stdin
 	child.Stdout = logFile
 	child.Stderr = logFile
 	child.SysProcAttr = detachSysProcAttr()
 	if err := child.Start(); err != nil {
+		_ = commitR.Close()
+		_ = commitW.Close()
 		return fmt.Errorf("starting background watch: %w", err)
 	}
+	_ = commitR.Close() // the child owns the read end now
 	pid := child.Process.Pid
-	_ = child.Process.Release() // detach from the child; this also zeroes Pid, so read it first
 
+	abort := func(cause error) error {
+		_ = commitW.Close()
+		terminateAndReap(child)
+		_ = os.RemoveAll(txnDir)
+		return cause
+	}
+
+	ready, err := waitForBgReady(ctx, txnDir, pid, stores)
+	if err != nil {
+		return abort(fmt.Errorf("background watch failed to start: %w", err))
+	}
+	_ = ready
+	readySeen := time.Now()
+
+	if err := bgTestMetadataDelay(ctx); err != nil {
+		return abort(err)
+	}
 	st := bgState{
-		PID:       pid,
-		Provider:  provider,
-		DryRun:    dryRun,
-		StartedAt: time.Now(),
-		LogPath:   logPath,
+		PID:           pid,
+		Provider:      provider,
+		DryRun:        dryRun,
+		StartedAt:     time.Now(),
+		LogPath:       logPath,
+		Accounts:      ids,
+		AccountStores: stores,
 	}
 	if err := writeBgState(st); err != nil {
-		return fmt.Errorf("recording background state: %w", err)
+		return abort(fmt.Errorf("recording background state: %w", err))
 	}
+	// Persisting state can take longer than expected; re-check the cutoff before
+	// committing, and treat a miss exactly like any other pre-commit failure.
+	if time.Since(readySeen) > bgCommitCutoff {
+		_ = removeBgState()
+		return abort(fmt.Errorf("background watch start missed the %s commit cutoff; aborting", bgCommitCutoff))
+	}
+	if err := ctx.Err(); err != nil {
+		_ = removeBgState()
+		return abort(err)
+	}
+	if _, err := commitW.Write([]byte{bgCommitByte}); err != nil {
+		_ = removeBgState()
+		return abort(fmt.Errorf("committing background watch start: %w", err))
+	}
+	_ = commitW.Close()
+	_ = child.Process.Release() // detached: survive this parent
+	// The watcher has everything it needs now; no later validation may reject.
+	_ = os.RemoveAll(txnDir)
 
 	text := localizedText()
-	fmt.Fprintf(out, text.bgStartedFmt, st.PID, provider, dryRunNote(dryRun))
+	fmt.Fprintf(out, text.bgStartedFmt, st.PID, strings.Join(ids, ", "), dryRunNote(dryRun))
 	fmt.Fprintf(out, text.bgLogPathFmt, logPath)
 	fmt.Fprintln(out, text.bgStartFollowUp)
 	return nil
 }
 
+// accountStoresForTargets snapshots a resolved selection in order.
+func accountStoresForTargets(targets []scheduler.Target) []bgAccountStore {
+	stores := make([]bgAccountStore, 0, len(targets))
+	for _, t := range targets {
+		a := t.Provider.Account()
+		stores = append(stores, bgAccountStore{
+			ID:            a.Key.String(),
+			CredentialDir: a.CredentialDir,
+			DefaultStore:  a.DefaultStore,
+		})
+	}
+	return stores
+}
+
+func accountIDs(stores []bgAccountStore) []string {
+	ids := make([]string, len(stores))
+	for i, s := range stores {
+		ids[i] = s.ID
+	}
+	return ids
+}
+
+// publishBgReady atomically writes the child's startup reply. The parent polls
+// for this file and treats its presence as the child having acquired locks.
+func publishBgReady(dir string, ready bgReady) error {
+	return writeJSONAtomic(filepath.Join(dir, bgReadyName), ready, 0o600)
+}
+
+func publishBgReadyError(dir string, cause error) error {
+	return publishBgReady(dir, bgReady{Error: cause.Error()})
+}
+
+func readBgReady(dir string) (bgReady, bool) {
+	data, err := os.ReadFile(filepath.Join(dir, bgReadyName))
+	if err != nil {
+		return bgReady{}, false
+	}
+	var ready bgReady
+	if err := json.Unmarshal(data, &ready); err != nil {
+		return bgReady{}, false
+	}
+	return ready, true
+}
+
+// waitForBgReady waits up to bgStartTimeout for the child to publish a matching
+// account snapshot. It never accepts a different selection than the one the
+// parent resolved.
+func waitForBgReady(ctx context.Context, dir string, pid int, want []bgAccountStore) (bgReady, error) {
+	deadline := time.Now().Add(bgStartTimeout)
+	for {
+		if err := ctx.Err(); err != nil {
+			return bgReady{}, err
+		}
+		if ready, ok := readBgReady(dir); ok {
+			if ready.Error != "" {
+				return ready, errors.New(ready.Error)
+			}
+			if ready.PID != pid {
+				return ready, fmt.Errorf("startup reply names pid %d, want %d", ready.PID, pid)
+			}
+			if !sameAccountStores(ready.Accounts, want) {
+				return ready, errors.New("startup reply account selection changed")
+			}
+			return ready, nil
+		}
+		if !time.Now().Before(deadline) {
+			return bgReady{}, fmt.Errorf("timed out after %s", bgStartTimeout)
+		}
+		time.Sleep(bgReadyPollInterval)
+	}
+}
+
+// bgTestMetadataDelay is a test seam for the commit cutoff: a positive duration
+// in LIMITPING_TEST_BG_METADATA_DELAY suspends the parent just before writing
+// bg.json. It is a no-op otherwise.
+func bgTestMetadataDelay(ctx context.Context) error {
+	raw := os.Getenv(bgTestMetadataDelayEnv)
+	if raw == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
+func sameAccountStores(a, b []bgAccountStore) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// awaitBgCommit blocks the detached watcher until the parent commits the start
+// with exactly one 0x01 byte. EOF, a different byte, timeout, cancellation, or
+// an unreadable stdin all mean the start was aborted.
+func awaitBgCommit(ctx context.Context, r io.Reader) error {
+	timeoutErr := fmt.Errorf("timed out after %s waiting for background start commit", bgStartTimeout)
+	type result struct {
+		b   byte
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		var b [1]byte
+		_, err := io.ReadFull(r, b[:])
+		ch <- result{b: b[0], err: err}
+	}()
+	timer := time.NewTimer(bgStartTimeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return fmt.Errorf("background start was not committed: %w", res.err)
+		}
+		if res.b != bgCommitByte {
+			return fmt.Errorf("background start was not committed: unexpected byte %#x", res.b)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return timeoutErr
+	}
+}
+
+// terminateAndReap stops the not-yet-committed child and waits for it, killing
+// it only if the graceful stop does not land quickly.
+func terminateAndReap(cmd *exec.Cmd) {
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+}
+
 // runBgStatus reports whether the background watcher is running. When it is, it
-// resolves the watched provider selection (so "all" expands to the real list)
-// and prints each provider's current usage, ending with a hint at the relevant
-// subcommands so they stay discoverable from bare `bg`.
+// resolves the recorded account snapshot (or, for legacy state, the selector)
+// and prints each unchanged account's current usage, ending with a hint at the
+// relevant subcommands so they stay discoverable from bare `bg`.
 func runBgStatus(ctx context.Context, out io.Writer) error {
 	text := localizedText()
 	st, ok := readBgState()
@@ -242,10 +590,25 @@ func runBgStatus(ctx context.Context, out io.Writer) error {
 		fmt.Fprintln(out, text.bgHintStart)
 		return nil
 	}
-	if !processAlive(st.PID) {
-		_ = removeBgState() // stale: the process died without cleaning up
-		fmt.Fprintf(out, text.bgClearedStaleFmt, st.PID)
+	// Read-only: a dead pid is reported, never removed. Only start/stop clear
+	// stale state, under bg.lock. For new-format state, liveness is proved by
+	// the account watch locks, not by the bare pid.
+	watcher, err := inspectBgWatcher(st)
+	if err != nil {
+		return err
+	}
+	switch watcher.state {
+	case bgWatcherStale:
+		fmt.Fprintf(out, text.bgStaleFmt, st.PID)
 		fmt.Fprintln(out, text.bgHintStart)
+		return nil
+	case bgWatcherHeldElsewhere:
+		if watcher.ownerKnown {
+			fmt.Fprintf(out, text.bgLockedElsewhereFmt+"\n", st.PID, watcher.ownerPID)
+		} else {
+			fmt.Fprintf(out, text.bgLockedElsewhereUnknownFmt+"\n", st.PID)
+		}
+		fmt.Fprintln(out, text.bgHintManage)
 		return nil
 	}
 	fmt.Fprintf(out, text.bgRunningFmt, st.PID)
@@ -254,46 +617,69 @@ func runBgStatus(ctx context.Context, out io.Writer) error {
 	fmt.Fprintf(out, "  %s: %s\n", text.bgFieldLogs, st.LogPath)
 	printBgPingHistory(out, text, st)
 
-	// Resolve the watched selection to the actual providers. On failure (e.g.
-	// nothing enabled in config now), fall back to the raw selection rather than
-	// failing the whole status read.
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-	providers, perr := selectProviders(cfg, st.Provider)
-	if perr != nil {
+	// Legacy state has only the selector: show it, but do not re-expand it
+	// against today's config.
+	if len(st.Accounts) == 0 {
 		fmt.Fprintf(out, "  %s: %s%s\n", text.bgFieldWatching, st.Provider, dryRunNote(st.DryRun))
 		fmt.Fprintln(out, text.bgHintManage)
 		return nil
 	}
+	fmt.Fprintf(out, "  %s: %s%s\n", text.bgFieldWatching, strings.Join(st.Accounts, ", "), dryRunNote(st.DryRun))
 
-	names := make([]string, len(providers))
-	for i, p := range providers {
-		names[i] = p.Name()
+	// State without store snapshots cannot be checked against the current
+	// config, so its IDs are labels only.
+	if len(st.AccountStores) == 0 {
+		fmt.Fprintln(out, text.bgHintManage)
+		return nil
 	}
-	fmt.Fprintf(out, "  %s: %s%s\n", text.bgFieldWatching, strings.Join(names, ", "), dryRunNote(st.DryRun))
 
-	// Per-provider usage, the same view as `limitping status`, plus when the
-	// watcher plans to ping that provider again.
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	accounts, err := cfg.Accounts()
+	if err != nil {
+		return err
+	}
+	byID := make(map[string]config.Account, len(accounts))
+	for _, a := range accounts {
+		byID[a.Key.String()] = a
+	}
+
+	// Per-account usage, the same view as `limitping status`, plus when the
+	// watcher plans to ping that account again.
 	fmt.Fprintln(out)
-	for _, p := range providers {
+	for _, snap := range st.AccountStores {
+		a, ok := byID[snap.ID]
+		if !ok {
+			fmt.Fprintf(out, text.bgAccountRemovedFmt, snap.ID)
+			continue
+		}
+		if a.CredentialDir != snap.CredentialDir || a.DefaultStore != snap.DefaultStore {
+			fmt.Fprintf(out, text.bgAccountStoreChangedFmt, snap.ID)
+			continue
+		}
+		p := buildProvider(a)
+		id := a.Key.String()
 		spendCh := make(chan *spend.Summary, 1)
-		go func() { spendCh <- localSpend(ctx, p.Name()) }()
+		go func() { spendCh <- localSpend(ctx, a) }()
 
 		rctx, cancel := context.WithTimeout(ctx, bgUsageTimeout)
 		u, uerr := p.ReadUsage(rctx)
 		cancel()
 		sum := <-spendCh
 		if uerr != nil {
-			fmt.Fprintf(out, text.statusErrorFmt, p.Name(), localizedProviderError(text, uerr))
+			fmt.Fprintf(out, text.statusErrorFmt, id, localizedProviderError(text, uerr))
 			fmt.Fprintln(out)
 			continue
 		}
-		printUsageBody(out, text, u, false, cfg.UsageDisplay, sum)
+		printUsageBody(out, text, u, a, false, cfg.UsageDisplay, sum)
+		if advice := hooksAdvice(text, a); advice != "" {
+			fmt.Fprint(out, advice)
+		}
 		// The provider's own next planned ping, with the one-time align_start
 		// anchor folded in (scheduler.NextPing).
-		if target, terr := makeTarget(p, providerConfig(cfg, p.Name())); terr == nil {
+		if target, terr := makeTarget(p); terr == nil {
 			at := scheduler.NextPing(target, u, cfg, time.Now())
 			fmt.Fprintf(out, text.bgNextPingFmt, text.bgFieldNextPing, at.Local().Format("2006-01-02 15:04:05"), fmtDur(text, time.Until(at)))
 		}
@@ -450,23 +836,61 @@ func localizedBgPingStatus(text cliText, status bgPingStatus) string {
 
 // runBgStop terminates the background watcher gracefully.
 func runBgStop(out io.Writer) error {
+	releaseLock, err := acquireBgLifecycleLock()
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
+
 	text := localizedText()
 	st, ok := readBgState()
 	if !ok {
 		fmt.Fprintln(out, text.bgNotRunning)
 		return nil
 	}
-	if !processAlive(st.PID) {
+	watcher, err := inspectBgWatcher(st)
+	if err != nil {
+		return err
+	}
+	switch watcher.state {
+	case bgWatcherStale:
 		_ = removeBgState()
 		fmt.Fprintf(out, text.bgStopWasStaleFmt, st.PID)
 		return nil
+	case bgWatcherHeldElsewhere:
+		if watcher.ownerKnown {
+			fmt.Fprintf(out, text.bgLockedElsewhereFmt+"\n", st.PID, watcher.ownerPID)
+		} else {
+			fmt.Fprintf(out, text.bgLockedElsewhereUnknownFmt+"\n", st.PID)
+		}
+		return nil
 	}
 	if err := terminateProcess(st.PID); err != nil {
+		if processGone(err) {
+			// The watcher exited between the identity check and the signal.
+			_ = removeBgState()
+			fmt.Fprintf(out, text.bgStoppedFmt, st.PID)
+			return nil
+		}
 		return fmt.Errorf("stopping pid %d: %w", st.PID, err)
 	}
-	// watch handles SIGTERM via signal.NotifyContext; give it a moment to exit.
-	for i := 0; i < 50 && processAlive(st.PID); i++ {
-		time.Sleep(100 * time.Millisecond)
+	// watch handles SIGTERM via signal.NotifyContext, releasing its account locks
+	// on exit. Poll identity, not just the pid: lock-free means exited, and this
+	// also avoids treating an unreaped zombie as running.
+	deadline := time.Now().Add(bgStopTimeout)
+	for {
+		watcher, err := inspectBgWatcher(st)
+		if err != nil {
+			return err
+		}
+		if watcher.state == bgWatcherStale {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			fmt.Fprintf(out, text.bgStopTimeoutFmt, st.PID)
+			return nil
+		}
+		time.Sleep(bgStopPollInterval)
 	}
 	_ = removeBgState()
 	fmt.Fprintf(out, text.bgStoppedFmt, st.PID)
@@ -597,11 +1021,41 @@ func writeBgState(st bgState) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(st, "", "  ")
+	return writeJSONAtomic(path, st, 0o600)
+}
+
+// writeJSONAtomic replaces path with v: the content becomes visible all at once
+// and carries the requested permissions. The temp file is created in the target
+// directory so publication is a same-directory rename; on Windows that is
+// MoveFileEx with MOVEFILE_REPLACE_EXISTING, which is acceptable here.
+func writeJSONAtomic(path string, v any, mode os.FileMode) error {
+	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	data = append(data, '\n')
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath) // a no-op once renamed
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func removeBgState() error {

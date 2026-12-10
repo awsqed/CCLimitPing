@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/wavever/CCLimitPing/internal/auth"
 	"github.com/wavever/CCLimitPing/internal/config"
 	"github.com/wavever/CCLimitPing/internal/provider"
 	"github.com/wavever/CCLimitPing/internal/scheduler"
@@ -307,126 +309,187 @@ func newVersionCmd() *cobra.Command {
 	}
 }
 
-// buildProvider constructs a single provider from config.
-func buildProvider(name string, cfg config.Config) (provider.Provider, error) {
-	switch name {
+// providerKinds is the stable order of provider kinds in selections.
+var providerKinds = []string{"claude", "codex", "opencode-go"}
+
+// buildProvider constructs the provider instance for a resolved account.
+func buildProvider(a config.Account) provider.Provider {
+	switch a.Key.Kind {
 	case "claude":
-		return provider.NewClaude(cfg.Claude), nil
+		return provider.NewClaude(a)
 	case "codex":
-		return provider.NewCodex(cfg.Codex), nil
-	case "opencode-go":
-		return provider.NewOpenCodeGo(cfg.OpenCodeGo), nil
+		return provider.NewCodex(a)
 	default:
-		return nil, fmt.Errorf("unknown provider %q (want claude, codex, opencode-go, or all)", name)
+		return provider.NewOpenCodeGo(a)
 	}
 }
 
-// enabledProviders returns the providers marked enabled in config.
-func enabledProviders(cfg config.Config) []provider.Provider {
-	var ps []provider.Provider
-	if cfg.Claude.Enabled {
-		ps = append(ps, provider.NewClaude(cfg.Claude))
-	}
-	if cfg.Codex.Enabled {
-		ps = append(ps, provider.NewCodex(cfg.Codex))
-	}
-	if cfg.OpenCodeGo.Enabled {
-		ps = append(ps, provider.NewOpenCodeGo(cfg.OpenCodeGo))
-	}
-	return ps
-}
-
-// selectProviders resolves the --provider flag value to a provider set. "all"
-// (or empty) returns the enabled providers; a specific name returns that one
-// even if disabled (explicit override).
-func selectProviders(cfg config.Config, name string) ([]provider.Provider, error) {
-	if name == "" || name == "all" {
-		ps := enabledProviders(cfg)
-		if len(ps) == 0 {
-			return nil, fmt.Errorf("no providers enabled in config")
-		}
-		return ps, nil
-	}
-	p, err := buildProvider(name, cfg)
+// selectAccounts resolves a selector to accounts in config order.
+//
+// An empty selector or "all" means every enabled account, restricted to
+// allowedKinds when given. A bare kind means every configured account of that
+// kind, disabled ones included; a full kind:name means exactly that account.
+// No selector is case-folded and no comma list is accepted.
+func selectAccounts(cfg config.Config, selector string, allowedKinds ...string) ([]config.Account, error) {
+	accounts, err := cfg.Accounts()
 	if err != nil {
 		return nil, err
 	}
-	return []provider.Provider{p}, nil
+	allowed := func(kind string) bool {
+		return len(allowedKinds) == 0 || slices.Contains(allowedKinds, kind)
+	}
+	wantKinds := func() string {
+		if len(allowedKinds) == 0 {
+			return "claude, codex, opencode-go, or all"
+		}
+		return strings.Join(allowedKinds, ", ") + ", or all"
+	}
+
+	if selector == "" || selector == "all" {
+		var out []config.Account
+		for _, a := range accounts {
+			if a.Enabled && allowed(a.Key.Kind) {
+				out = append(out, a)
+			}
+		}
+		if len(out) == 0 {
+			if len(allowedKinds) > 0 {
+				return nil, fmt.Errorf("no enabled accounts support %s", strings.Join(allowedKinds, " or "))
+			}
+			return nil, fmt.Errorf("no providers enabled in config")
+		}
+		return rejectExplicitOpenCode(out)
+	}
+
+	if !strings.Contains(selector, ":") {
+		if !slices.Contains(providerKinds, selector) {
+			return nil, fmt.Errorf("unknown provider %q (want %s)", selector, wantKinds())
+		}
+		if !allowed(selector) {
+			return nil, fmt.Errorf("unsupported provider %q (want %s)", selector, wantKinds())
+		}
+		var out []config.Account
+		for _, a := range accounts {
+			if a.Key.Kind == selector {
+				out = append(out, a)
+			}
+		}
+		if len(out) == 0 {
+			return nil, fmt.Errorf("no %s accounts configured", selector)
+		}
+		return rejectExplicitOpenCode(out)
+	}
+
+	key, err := config.ParseAccountKey(selector)
+	if err != nil {
+		return nil, fmt.Errorf("malformed account %q (want kind:name)", selector)
+	}
+	if !slices.Contains(providerKinds, key.Kind) {
+		return nil, fmt.Errorf("unknown provider %q (want %s)", key.Kind, wantKinds())
+	}
+	if !allowed(key.Kind) {
+		return nil, fmt.Errorf("unsupported provider %q (want %s)", key.Kind, wantKinds())
+	}
+	for _, a := range accounts {
+		if a.Key == key {
+			return rejectExplicitOpenCode([]config.Account{a})
+		}
+	}
+	return nil, fmt.Errorf("unknown account %q", key.String())
 }
 
-// makeTarget pairs a provider with the scheduling options from its config
-// section.
-func makeTarget(p provider.Provider, pc config.ProviderConfig) (scheduler.Target, error) {
+// rejectExplicitOpenCode keeps the unimplemented explicit-directory route from
+// reaching a spawn or scheduler goroutine. The provider performs the same
+// check as a second line of defense.
+func rejectExplicitOpenCode(accounts []config.Account) ([]config.Account, error) {
+	for _, a := range accounts {
+		if a.Key.Kind == "opencode-go" && !a.DefaultStore {
+			return nil, fmt.Errorf("%s: explicit OpenCode Go credential directories are disabled until CLI login isolation is verified", a.Key)
+		}
+	}
+	return accounts, nil
+}
+
+// selectProviders resolves a selector to provider instances.
+func selectProviders(cfg config.Config, selector string) ([]provider.Provider, error) {
+	accounts, err := selectAccounts(cfg, selector)
+	if err != nil {
+		return nil, err
+	}
+	ps := make([]provider.Provider, 0, len(accounts))
+	for _, a := range accounts {
+		ps = append(ps, buildProvider(a))
+	}
+	return ps, nil
+}
+
+// makeTarget pairs a provider with the scheduling options from its account.
+func makeTarget(p provider.Provider) (scheduler.Target, error) {
+	a := p.Account()
+	pc := a.ProviderConfig
 	var anchor time.Time
 	if pc.AlignStart != "" {
 		t, err := time.Parse(time.RFC3339, pc.AlignStart)
 		if err != nil {
-			return scheduler.Target{}, fmt.Errorf("%s align_start: %w", p.Name(), err)
+			return scheduler.Target{}, fmt.Errorf("%s align_start: %w", a.Key, err)
 		}
 		anchor = t
 	}
 	return scheduler.Target{Provider: p, AlignStart: anchor, ActiveHours: pc.ActiveHours, AutoRedeem: pc.AutoRedeem}, nil
 }
 
-// buildTargets builds scheduler targets for all enabled providers.
-func buildTargets(cfg config.Config) ([]scheduler.Target, error) {
-	var targets []scheduler.Target
-	add := func(p provider.Provider, pc config.ProviderConfig) error {
-		t, err := makeTarget(p, pc)
+// selectTargets resolves a selector to scheduler targets.
+func selectTargets(cfg config.Config, selector string) ([]scheduler.Target, error) {
+	accounts, err := selectAccounts(cfg, selector)
+	if err != nil {
+		return nil, err
+	}
+	targets := make([]scheduler.Target, 0, len(accounts))
+	for _, a := range accounts {
+		t, err := makeTarget(buildProvider(a))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		targets = append(targets, t)
-		return nil
-	}
-	if cfg.Claude.Enabled {
-		if err := add(provider.NewClaude(cfg.Claude), cfg.Claude); err != nil {
-			return nil, err
-		}
-	}
-	if cfg.Codex.Enabled {
-		if err := add(provider.NewCodex(cfg.Codex), cfg.Codex); err != nil {
-			return nil, err
-		}
-	}
-	if cfg.OpenCodeGo.Enabled {
-		if err := add(provider.NewOpenCodeGo(cfg.OpenCodeGo), cfg.OpenCodeGo); err != nil {
-			return nil, err
-		}
-	}
-	if len(targets) == 0 {
-		return nil, fmt.Errorf("no providers enabled in config")
 	}
 	return targets, nil
 }
 
-// selectTargets resolves a provider name to scheduler targets. "all" (or empty)
-// returns targets for every enabled provider; a specific name returns just that
-// one, even if it's disabled in config (an explicit override, matching `ping`).
-func selectTargets(cfg config.Config, name string) ([]scheduler.Target, error) {
-	if name == "" || name == "all" {
-		return buildTargets(cfg)
+// providerFlagName is the flag that selects accounts on commands that also keep
+// a positional selector.
+const providerFlagName = "provider"
+
+// selectorFrom resolves a command's selector from its --provider flag or its
+// one optional positional argument. Using both is an error, as is an explicitly
+// empty flag value; no value at all means "all".
+func selectorFrom(cmd *cobra.Command, args []string) (string, error) {
+	if cmd.Flags().Changed(providerFlagName) {
+		v, _ := cmd.Flags().GetString(providerFlagName)
+		if v == "" {
+			return "", fmt.Errorf("--%s requires a value", providerFlagName)
+		}
+		if len(args) > 0 {
+			return "", fmt.Errorf("--%s cannot be combined with a positional selector", providerFlagName)
+		}
+		return v, nil
 	}
-	p, err := buildProvider(name, cfg)
-	if err != nil {
-		return nil, err
+	if len(args) > 0 {
+		return args[0], nil
 	}
-	t, err := makeTarget(p, providerConfig(cfg, name))
-	if err != nil {
-		return nil, err
-	}
-	return []scheduler.Target{t}, nil
+	return "all", nil
 }
 
-// providerConfig returns the config section for a provider name.
-func providerConfig(cfg config.Config, name string) config.ProviderConfig {
-	switch name {
+func claudeLocation(a config.Account) auth.ClaudeLocation {
+	return auth.ClaudeLocation{Dir: a.CredentialDir, DefaultStore: a.DefaultStore}
+}
+
+// accountEnv returns a fresh child environment routed to one account.
+func accountEnv(base []string, a config.Account) []string {
+	switch a.Key.Kind {
 	case "claude":
-		return cfg.Claude
+		return auth.ClaudeEnv(base, claudeLocation(a))
 	case "codex":
-		return cfg.Codex
-	case "opencode-go":
-		return cfg.OpenCodeGo
+		return auth.CodexEnv(base, a.CredentialDir)
 	}
-	return config.ProviderConfig{}
+	return append([]string(nil), base...)
 }

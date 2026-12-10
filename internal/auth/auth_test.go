@@ -50,7 +50,7 @@ func writeCodexAuth(t *testing.T, contents string) string {
 func TestCodexTokenLoadsFromAuthJSON(t *testing.T) {
 	writeCodexAuth(t, `{"tokens":{"access_token":"at-1","refresh_token":"rt-1","account_id":"acct-1"}}`)
 
-	a := NewCodexAuth()
+	a := NewCodexAuth(os.Getenv("CODEX_HOME"))
 	tok, err := a.Token(context.Background())
 	if err != nil {
 		t.Fatalf("Token: %v", err)
@@ -73,7 +73,7 @@ func TestCodexTokenErrors(t *testing.T) {
 	for name, contents := range cases {
 		t.Run(name, func(t *testing.T) {
 			writeCodexAuth(t, contents)
-			if _, err := NewCodexAuth().Token(context.Background()); err == nil {
+			if _, err := NewCodexAuth(os.Getenv("CODEX_HOME")).Token(context.Background()); err == nil {
 				t.Fatalf("Token accepted %q", contents)
 			}
 		})
@@ -81,7 +81,7 @@ func TestCodexTokenErrors(t *testing.T) {
 
 	t.Run("missing file", func(t *testing.T) {
 		t.Setenv("CODEX_HOME", t.TempDir())
-		if _, err := NewCodexAuth().Token(context.Background()); err == nil {
+		if _, err := NewCodexAuth(os.Getenv("CODEX_HOME")).Token(context.Background()); err == nil {
 			t.Fatal("Token succeeded without auth.json")
 		}
 	})
@@ -107,7 +107,7 @@ func TestCodexRefreshRotatesAndPersists(t *testing.T) {
 		return jsonResponse(200, `{"access_token":"at-new","refresh_token":"rt-new","id_token":"id-new"}`), nil
 	})
 
-	a := NewCodexAuth()
+	a := NewCodexAuth(os.Getenv("CODEX_HOME"))
 	tok, err := a.Refresh(context.Background())
 	if err != nil {
 		t.Fatalf("Refresh: %v", err)
@@ -144,7 +144,7 @@ func TestCodexRefreshFailures(t *testing.T) {
 		fakeRefreshEndpoint(t, func(*http.Request) (*http.Response, error) {
 			return jsonResponse(500, `{}`), nil
 		})
-		if _, err := NewCodexAuth().Refresh(context.Background()); err == nil {
+		if _, err := NewCodexAuth(os.Getenv("CODEX_HOME")).Refresh(context.Background()); err == nil {
 			t.Fatal("Refresh accepted HTTP 500")
 		}
 	})
@@ -153,7 +153,7 @@ func TestCodexRefreshFailures(t *testing.T) {
 		fakeRefreshEndpoint(t, func(*http.Request) (*http.Response, error) {
 			return jsonResponse(200, `{"access_token":""}`), nil
 		})
-		if _, err := NewCodexAuth().Refresh(context.Background()); err == nil {
+		if _, err := NewCodexAuth(os.Getenv("CODEX_HOME")).Refresh(context.Background()); err == nil {
 			t.Fatal("Refresh accepted an empty access_token")
 		}
 	})
@@ -163,7 +163,7 @@ func TestCodexRefreshFailures(t *testing.T) {
 			t.Fatal("refresh request sent without a refresh token")
 			return nil, nil
 		})
-		if _, err := NewCodexAuth().Refresh(context.Background()); err == nil {
+		if _, err := NewCodexAuth(os.Getenv("CODEX_HOME")).Refresh(context.Background()); err == nil {
 			t.Fatal("Refresh succeeded without a refresh token")
 		}
 	})
@@ -199,7 +199,7 @@ func writeClaudeCreds(t *testing.T, contents string) string {
 func TestClaudeTokenLoadsWrappedShape(t *testing.T) {
 	writeClaudeCreds(t, `{"claudeAiOauth":{"accessToken":"at-1","refreshToken":"rt-1","scopes":["user:profile"]}}`)
 
-	tok, err := NewClaudeAuth().Token(context.Background())
+	tok, err := claudeTestAuth().Token(context.Background())
 	if err != nil {
 		t.Fatalf("Token: %v", err)
 	}
@@ -211,7 +211,7 @@ func TestClaudeTokenLoadsWrappedShape(t *testing.T) {
 func TestClaudeTokenLoadsFlatShape(t *testing.T) {
 	writeClaudeCreds(t, `{"accessToken":"at-flat","refreshToken":"rt-flat"}`)
 
-	tok, err := NewClaudeAuth().Token(context.Background())
+	tok, err := claudeTestAuth().Token(context.Background())
 	if err != nil {
 		t.Fatalf("Token: %v", err)
 	}
@@ -223,13 +223,13 @@ func TestClaudeTokenLoadsFlatShape(t *testing.T) {
 func TestClaudeTokenErrors(t *testing.T) {
 	t.Run("missing file", func(t *testing.T) {
 		writeClaudeCreds(t, "")
-		if _, err := NewClaudeAuth().Token(context.Background()); err == nil {
+		if _, err := claudeTestAuth().Token(context.Background()); err == nil {
 			t.Fatal("Token succeeded without credentials")
 		}
 	})
 	t.Run("no access token", func(t *testing.T) {
 		writeClaudeCreds(t, `{"claudeAiOauth":{"refreshToken":"rt-1"}}`)
-		if _, err := NewClaudeAuth().Token(context.Background()); err == nil {
+		if _, err := claudeTestAuth().Token(context.Background()); err == nil {
 			t.Fatal("Token succeeded without accessToken")
 		}
 	})
@@ -252,7 +252,7 @@ func TestClaudeRefreshRotatesAndPersists(t *testing.T) {
 		return jsonResponse(200, `{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}`), nil
 	})
 
-	a := NewClaudeAuth()
+	a := claudeTestAuth()
 	tok, err := a.Refresh(context.Background())
 	if err != nil {
 		t.Fatalf("Refresh: %v", err)
@@ -290,37 +290,36 @@ func TestClaudeRefreshFailsWithoutRefreshToken(t *testing.T) {
 		t.Fatal("refresh request sent without a refresh token")
 		return nil, nil
 	})
-	if _, err := NewClaudeAuth().Refresh(context.Background()); err == nil {
+	if _, err := claudeTestAuth().Refresh(context.Background()); err == nil {
 		t.Fatal("Refresh succeeded without a refresh token")
 	}
 }
 
+func claudeTestAuth() *ClaudeAuth {
+	home, _ := os.UserHomeDir()
+	return NewClaudeAuth(ClaudeLocation{Dir: filepath.Join(home, ".claude"), DefaultStore: true})
+}
+
 func TestClaudeKeychainServiceFollowsConfigDir(t *testing.T) {
-	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
-	os.Unsetenv("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	if got := claudeKeychainService(); got != "Claude Code-credentials" {
+	// The default store keeps Claude Code's own service name; an explicit
+	// directory gets its own, named after the first 8 hex digits of its SHA-256,
+	// so two installs never share a login.
+	def := ClaudeLocation{Dir: "/home/me/.claude", DefaultStore: true}
+	if got := claudeKeychainService(def); got != "Claude Code-credentials" {
 		t.Fatalf("default service = %q", got)
 	}
-
-	// Claude Code names a non-default config dir's item after the first 8 hex
-	// digits of the dir's SHA-256, so two installs never share a login.
-	t.Setenv("CLAUDE_CONFIG_DIR", "/tmp/claude-work")
-	if got := claudeKeychainService(); got != "Claude Code-credentials-"+sha8("/tmp/claude-work") {
+	explicit := ClaudeLocation{Dir: "/tmp/claude-work"}
+	if got := claudeKeychainService(explicit); got != "Claude Code-credentials-"+sha8("/tmp/claude-work") {
 		t.Fatalf("config-dir service = %q", got)
 	}
-	if path, _ := claudeCredentialsPath(); path != filepath.Join("/tmp/claude-work", ".credentials.json") {
-		t.Fatalf("credentials path = %q", path)
+	if got := explicit.CredentialsPath(); got != filepath.Join("/tmp/claude-work", ".credentials.json") {
+		t.Fatalf("credentials path = %q", got)
 	}
-
-	// The secure-storage override wins, and an empty one means the default.
-	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/tmp/claude-secure")
-	if got := claudeKeychainService(); got != "Claude Code-credentials-"+sha8("/tmp/claude-secure") {
-		t.Fatalf("secure-storage service = %q", got)
+	if got := def.GlobalConfigPath(); got != filepath.Join("/home/me", ".claude.json") {
+		t.Fatalf("default global config = %q", got)
 	}
-	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
-	if got := claudeKeychainService(); got != "Claude Code-credentials" {
-		t.Fatalf("empty secure-storage override service = %q", got)
+	if got := explicit.GlobalConfigPath(); got != filepath.Join("/tmp/claude-work", ".claude.json") {
+		t.Fatalf("explicit global config = %q", got)
 	}
 }
 

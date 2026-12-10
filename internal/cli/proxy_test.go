@@ -322,15 +322,15 @@ func TestSessionInjectorSerializesSubmit(t *testing.T) {
 
 func TestContinueMessageDefaults(t *testing.T) {
 	cfg := config.Default()
-	if got := continueMessage(cfg, "claude"); got != "continue" {
+	if got := continueMessage(cfg, config.Account{ProviderConfig: cfg.Claude[0].ProviderConfig}); got != "continue" {
 		t.Errorf("default claude continue message = %q", got)
 	}
-	cfg.Codex.ContinuePrompt = ""
-	if got := continueMessage(cfg, "codex"); got != "continue" {
+	cfg.Codex[0].ContinuePrompt = ""
+	if got := continueMessage(cfg, config.Account{ProviderConfig: cfg.Codex[0].ProviderConfig}); got != "continue" {
 		t.Errorf("empty codex continue message should fall back to %q, got %q", "continue", got)
 	}
-	cfg.Claude.ContinuePrompt = "继续任务"
-	if got := continueMessage(cfg, "claude"); got != "继续任务" {
+	cfg.Claude[0].ContinuePrompt = "继续任务"
+	if got := continueMessage(cfg, config.Account{ProviderConfig: cfg.Claude[0].ProviderConfig}); got != "继续任务" {
 		t.Errorf("custom claude continue message = %q", got)
 	}
 }

@@ -6,8 +6,8 @@
 //
 // State lives under config.Dir()/activity:
 //
-//	activity/<provider>/<session>.json  per-session marker {event, updated_at}
-//	activity/<provider>.enabled         sentinel: trust the hook signal
+//	activity/<kind>/acct-<name>/sessions/<session>.json  per-session marker
+//	activity/<kind>/acct-<name>/enabled                  sentinel: trust the hook signal
 package activity
 
 import (
@@ -56,8 +56,8 @@ type marker struct {
 }
 
 // Mark records that sessionID for provider is mid-turn. Called on running events.
-func Mark(provider, sessionID, event string) error {
-	dir, err := providerDir(provider)
+func Mark(key config.AccountKey, sessionID, event string) error {
+	dir, err := sessionDir(key)
 	if err != nil {
 		return err
 	}
@@ -73,8 +73,8 @@ func Mark(provider, sessionID, event string) error {
 
 // Clear removes the marker for sessionID. Called on stop events. A missing
 // marker is not an error.
-func Clear(provider, sessionID string) error {
-	dir, err := providerDir(provider)
+func Clear(key config.AccountKey, sessionID string) error {
+	dir, err := sessionDir(key)
 	if err != nil {
 		return err
 	}
@@ -87,8 +87,8 @@ func Clear(provider, sessionID string) error {
 // Active reports whether any session of provider is mid-turn. A marker counts as
 // live when its recorded time is within activityTTL and its event is a running
 // event; stale markers are pruned opportunistically.
-func Active(provider string) (string, bool, error) {
-	dir, err := providerDir(provider)
+func Active(key config.AccountKey) (string, bool, error) {
+	dir, err := sessionDir(key)
 	if err != nil {
 		return "", false, err
 	}
@@ -127,8 +127,8 @@ func Active(provider string) (string, bool, error) {
 }
 
 // Enabled reports whether hook-based detection has been installed for provider.
-func Enabled(provider string) bool {
-	path, err := sentinelPath(provider)
+func Enabled(key config.AccountKey) bool {
+	path, err := sentinelPath(key)
 	if err != nil {
 		return false
 	}
@@ -138,8 +138,8 @@ func Enabled(provider string) bool {
 
 // SetEnabled creates or removes the provider's sentinel, marking whether the
 // hook signal should be trusted over the process-scan fallback.
-func SetEnabled(provider string, enabled bool) error {
-	path, err := sentinelPath(provider)
+func SetEnabled(key config.AccountKey, enabled bool) error {
+	path, err := sentinelPath(key)
 	if err != nil {
 		return err
 	}
@@ -175,20 +175,28 @@ func root() (string, error) {
 	return filepath.Join(dir, "activity"), nil
 }
 
-func providerDir(provider string) (string, error) {
+func accountDir(key config.AccountKey) (string, error) {
 	r, err := root()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(r, sanitize(provider)), nil
+	return key.StatePath(r), nil
 }
 
-func sentinelPath(provider string) (string, error) {
-	r, err := root()
+func sessionDir(key config.AccountKey) (string, error) {
+	dir, err := accountDir(key)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(r, sanitize(provider)+".enabled"), nil
+	return filepath.Join(dir, "sessions"), nil
+}
+
+func sentinelPath(key config.AccountKey) (string, error) {
+	dir, err := accountDir(key)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "enabled"), nil
 }
 
 func sessionFile(sessionID string) string {

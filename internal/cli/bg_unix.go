@@ -2,7 +2,10 @@
 
 package cli
 
-import "syscall"
+import (
+	"errors"
+	"syscall"
+)
 
 // detachSysProcAttr puts the background watcher in its own session, detached from
 // the controlling terminal so it survives the launching shell closing.
@@ -26,4 +29,10 @@ func processAlive(pid int) bool {
 // catches it and stops its loops cleanly.
 func terminateProcess(pid int) error {
 	return syscall.Kill(pid, syscall.SIGTERM)
+}
+
+// processGone reports an exit race: the process disappeared between the
+// liveness check and the signal.
+func processGone(err error) bool {
+	return errors.Is(err, syscall.ESRCH)
 }

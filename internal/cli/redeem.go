@@ -24,28 +24,48 @@ func newRedeemCmd() *cobra.Command {
 	var dryRun, force bool
 	text := localizedText()
 	cmd := &cobra.Command{
-		Use:       "redeem [provider]",
-		Aliases:   []string{"r"},
-		Short:     text.redeemShort,
-		Long:      text.redeemLong,
-		Args:      cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs),
-		ValidArgs: []string{"claude", "codex"},
+		Use:     "redeem [selector]",
+		Aliases: []string{"r"},
+		Short:   text.redeemShort,
+		Long:    text.redeemLong,
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			name, err := selectorFrom(cmd, args)
+			if err != nil {
+				return err
+			}
 			cfg, err := config.Load()
 			if err != nil {
 				return err
 			}
-			ps := enabledProviders(cfg)
-			if len(args) == 1 {
-				p, err := buildProvider(args[0], cfg)
+			var accounts []config.Account
+			if name == "all" {
+				all, err := cfg.Accounts()
 				if err != nil {
 					return err
 				}
-				ps = []provider.Provider{p}
+				for _, a := range all {
+					if (a.Key.Kind == "claude" || a.Key.Kind == "codex") && a.Enabled {
+						accounts = append(accounts, a)
+					}
+				}
+				if len(accounts) == 0 {
+					return fmt.Errorf("no enabled accounts support redeem")
+				}
+			} else {
+				accounts, err = selectAccounts(cfg, name, "claude", "codex")
+				if err != nil {
+					return err
+				}
+			}
+			ps := make([]provider.Provider, len(accounts))
+			for i, a := range accounts {
+				ps[i] = buildProvider(a)
 			}
 			return runRedeem(cmd.Context(), cmd.OutOrStdout(), text, ps, dryRun, force)
 		},
 	}
+	cmd.Flags().String(providerFlagName, "", text.providerFlag)
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, text.redeemDryRunFlag)
 	cmd.Flags().BoolVar(&force, "force", false, text.redeemForceFlag)
 	return cmd
@@ -76,7 +96,7 @@ func runRedeem(ctx context.Context, out io.Writer, text cliText, ps []provider.P
 	// Why a provider has nothing to spend, when that is more than "it holds
 	// no resets": a failed read, cards it could not read, cards it holds but
 	// cannot use right now. Reported only when nothing can be spent anywhere.
-	var whyNone []error
+	var whyNone, readErrors []error
 	for _, p := range ps {
 		r, ok := p.(resetRedeemer)
 		if !ok {
@@ -86,14 +106,36 @@ func runRedeem(ctx context.Context, out io.Writer, text cliText, ps []provider.P
 		u, err := readUsageWithResetCredits(readCtx, r)
 		cancel()
 		if err != nil {
-			whyNone = append(whyNone, fmt.Errorf("%s: %w", r.Name(), err))
+			wrapped := fmt.Errorf("%s: %w", r.Account().Key.String(), err)
+			whyNone = append(whyNone, wrapped)
+			readErrors = append(readErrors, wrapped)
+			continue
+		}
+		// Cached cards plus a ResetCreditsError are still an unreadable
+		// account. Planning from them would let a confirmed sibling spend
+		// while this account's credit state is unknown.
+		if u.ResetCreditsError != nil {
+			wrapped := errors.New(fmt.Sprintf(text.redeemCardsUnreadFmt, r.Account().Key.String(), u.ResetCreditsError))
+			whyNone = append(whyNone, wrapped)
+			readErrors = append(readErrors, wrapped)
 			continue
 		}
 		if credit, ok := nextRedeemableCredit(u, time.Now()); ok {
 			plans = append(plans, redeemPlan{p: r, credit: credit, u: u})
-		} else if why := nothingToRedeem(text, r.Name(), u, time.Now()); why != "" {
+		} else if why := nothingToRedeem(text, r.Account().Key.String(), u, time.Now()); why != "" {
 			whyNone = append(whyNone, errors.New(why))
 		}
+	}
+
+	if dryRun {
+		for _, pl := range plans {
+			fmt.Fprint(out, redeemPlanLine(text, pl.p.Account().Key.String(), pl.credit))
+			if !force && lowValue(pl.u, pl.credit) {
+				fmt.Fprintf(out, text.redeemLowValueNoteFmt, clearedWindowUsage(text, pl.u, pl.credit))
+			}
+		}
+		fmt.Fprint(out, text.redeemDryRunNote)
+		return errors.Join(readErrors...)
 	}
 
 	switch {
@@ -101,32 +143,24 @@ func runRedeem(ctx context.Context, out io.Writer, text cliText, ps []provider.P
 		return errors.Join(whyNone...)
 	case len(plans) == 0:
 		return fmt.Errorf("%s", text.redeemNoneAvailable)
-	case len(plans) > 1 && !dryRun:
+	case len(plans) > 1:
 		names := make([]string, len(plans))
 		for i, pl := range plans {
-			names[i] = pl.p.Name()
+			names[i] = pl.p.Account().Key.String()
 		}
 		return fmt.Errorf(text.redeemPickProviderFmt, strings.Join(names, ", "), names[0])
 	}
-
-	if dryRun {
-		for _, pl := range plans {
-			fmt.Fprint(out, redeemPlanLine(text, pl.p.Name(), pl.credit))
-			if !force && lowValue(pl.u, pl.credit) {
-				fmt.Fprintf(out, text.redeemLowValueNoteFmt, clearedWindowUsage(text, pl.u, pl.credit))
-			}
-		}
-		fmt.Fprint(out, text.redeemDryRunNote)
-		return nil
+	if len(readErrors) > 0 {
+		return errors.Join(append(readErrors, errors.New("select one account explicitly to redeem"))...)
 	}
 
 	pl := plans[0]
 	// Some cards (Claude's early-use ones) reset whatever is there, however
 	// little, so an unchecked redeem at 5% burns the card for 5%.
 	if !force && lowValue(pl.u, pl.credit) {
-		return fmt.Errorf(text.redeemLowValueFmt, pl.p.Name(), clearedWindowUsage(text, pl.u, pl.credit))
+		return fmt.Errorf(text.redeemLowValueFmt, pl.p.Account().Key.String(), clearedWindowUsage(text, pl.u, pl.credit))
 	}
-	fmt.Fprint(out, redeemPlanLine(text, pl.p.Name(), pl.credit))
+	fmt.Fprint(out, redeemPlanLine(text, pl.p.Account().Key.String(), pl.credit))
 	// Bounded like the read above: for Codex this drives a `codex app-server`
 	// process, and a stuck one must not hang an irreversible command silently.
 	redeemCtx, cancel := context.WithTimeout(ctx, redeemTimeout)
@@ -134,11 +168,11 @@ func runRedeem(ctx context.Context, out io.Writer, text cliText, ps []provider.P
 	res, err := pl.p.RedeemResetCredit(redeemCtx, pl.credit)
 	// Even a failed request may have spent the card, and a needless nudge
 	// costs a running watch only one usage read.
-	_ = scheduler.Nudge(pl.p.Name())
+	_ = scheduler.Nudge(pl.p.Account().Key)
 	if err != nil {
-		return err
+		return fmt.Errorf("%s: %w", pl.p.Account().Key.String(), err)
 	}
-	fmt.Fprintf(out, text.redeemOutcomeFmt, pl.p.Name(), redeemOutcomeText(text, res))
+	fmt.Fprintf(out, text.redeemOutcomeFmt, pl.p.Account().Key.String(), redeemOutcomeText(text, res))
 	return nil
 }
 

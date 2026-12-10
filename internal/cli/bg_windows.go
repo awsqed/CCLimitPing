@@ -3,8 +3,11 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 // Windows process-creation flags (from winbase.h). DETACHED_PROCESS drops the
@@ -47,4 +50,12 @@ func terminateProcess(pid int) error {
 		return err
 	}
 	return p.Kill()
+}
+
+// processGone reports an exit race: FindProcess/Kill lost the process between
+// the liveness check and the signal.
+func processGone(err error) bool {
+	return errors.Is(err, os.ErrProcessDone) ||
+		errors.Is(err, windows.ERROR_INVALID_PARAMETER) ||
+		errors.Is(err, windows.ERROR_NOT_FOUND)
 }

@@ -42,10 +42,9 @@ func TestReadCodexUsesPerResponseRecords(t *testing.T) {
 		// Yesterday's turn, in a rollout still being appended to today.
 		codexRecordLine(now.AddDate(0, 0, -1), "resp_0", 999, 0, 999),
 	})
-	t.Setenv("CODEX_HOME", dir)
 
 	start := startOfDay(now)
-	byModel, available, err := readDay(readCodex, start)
+	byModel, available, err := readDay(func(since time.Time, add sink) (bool, error) { return readCodex(dir, since, add) }, start)
 	if err != nil {
 		t.Fatalf("readCodex() error = %v", err)
 	}
@@ -67,9 +66,9 @@ func TestReadCodexSplitsCacheWritesOutOfTheFreshInput(t *testing.T) {
 	line := fmt.Sprintf(`{"timestamp":%q,"type":"token_usage_record","payload":{"response_id":"resp_1",`+
 		`"usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":300,"output_tokens":10}}}`,
 		now.UTC().Format(time.RFC3339Nano))
-	t.Setenv("CODEX_HOME", writeCodexRollout(t, "rollout-a.jsonl", []string{codexTurnContext(now, "gpt-6.1-sol"), line}))
+	dir := writeCodexRollout(t, "rollout-a.jsonl", []string{codexTurnContext(now, "gpt-6.1-sol"), line})
 
-	byModel, _, err := readDay(readCodex, startOfDay(now))
+	byModel, _, err := readDay(func(since time.Time, add sink) (bool, error) { return readCodex(dir, since, add) }, startOfDay(now))
 	if err != nil {
 		t.Fatalf("readCodex() error = %v", err)
 	}
@@ -93,10 +92,9 @@ func TestReadCodexCountsAResumedThreadOnce(t *testing.T) {
 		shared,
 		codexRecordLine(now, "resp_2", 500, 0, 50),
 	})
-	t.Setenv("CODEX_HOME", dir)
 
 	start := startOfDay(now)
-	byModel, _, err := readDay(readCodex, start)
+	byModel, _, err := readDay(func(since time.Time, add sink) (bool, error) { return readCodex(dir, since, add) }, start)
 	if err != nil {
 		t.Fatalf("readCodex() error = %v", err)
 	}
@@ -112,10 +110,9 @@ func TestReadCodexFallsBackToTokenCountDeltas(t *testing.T) {
 		codexCountLine(now, 20000, 5000, 200),
 		codexCountLine(now.Add(time.Second), 21000, 19000, 300),
 	})
-	t.Setenv("CODEX_HOME", dir)
 
 	start := startOfDay(now)
-	byModel, _, err := readDay(readCodex, start)
+	byModel, _, err := readDay(func(since time.Time, add sink) (bool, error) { return readCodex(dir, since, add) }, start)
 	if err != nil {
 		t.Fatalf("readCodex() error = %v", err)
 	}
@@ -134,10 +131,9 @@ func TestReadCodexPrefersRecordsOverTheDuplicateTokenCounts(t *testing.T) {
 		codexRecordLine(now, "resp_1", 1000, 0, 100),
 		codexCountLine(now.Add(time.Millisecond), 1000, 0, 100),
 	})
-	t.Setenv("CODEX_HOME", dir)
 
 	start := startOfDay(now)
-	byModel, _, err := readDay(readCodex, start)
+	byModel, _, err := readDay(func(since time.Time, add sink) (bool, error) { return readCodex(dir, since, add) }, start)
 	if err != nil {
 		t.Fatalf("readCodex() error = %v", err)
 	}
@@ -147,10 +143,10 @@ func TestReadCodexPrefersRecordsOverTheDuplicateTokenCounts(t *testing.T) {
 }
 
 func TestReadCodexReportsUnavailableWithoutASessionsDir(t *testing.T) {
-	t.Setenv("CODEX_HOME", t.TempDir())
+	dir := t.TempDir()
 
 	start := startOfDay(time.Now())
-	_, available, err := readDay(readCodex, start)
+	_, available, err := readDay(func(since time.Time, add sink) (bool, error) { return readCodex(dir, since, add) }, start)
 	if err != nil {
 		t.Fatalf("readCodex() error = %v", err)
 	}

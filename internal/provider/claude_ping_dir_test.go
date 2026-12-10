@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wavever/CCLimitPing/internal/auth"
 	"github.com/wavever/CCLimitPing/internal/config"
 )
 
@@ -50,7 +51,7 @@ func TestClaudePingDirStaysInATrustedWorkingDirectory(t *testing.T) {
 	cwd := claudeTrustFixture(t, other)
 	// Trust the working directory as well, now that its path is known.
 	claudeTrustFixtureAdd(t, cwd)
-	if dir, borrowed := claudePingDir(true); borrowed || dir != "" {
+	if dir, borrowed := claudePingDir(auth.ClaudeLocation{Dir: os.Getenv("CLAUDE_CONFIG_DIR")}, true); borrowed || dir != "" {
 		t.Fatalf("claudePingDir = %q, %v; want the working directory kept", dir, borrowed)
 	}
 }
@@ -66,7 +67,7 @@ func TestClaudePingDirBorrowsATrustedDirectory(t *testing.T) {
 	}
 	claudeTrustFixture(t, gone, withSettings, plain)
 
-	dir, borrowed := claudePingDir(true)
+	dir, borrowed := claudePingDir(auth.ClaudeLocation{Dir: os.Getenv("CLAUDE_CONFIG_DIR")}, true)
 	if !borrowed || dir != plain {
 		t.Fatalf("claudePingDir = %q, %v; want %q: a missing directory and one whose settings could reroute the ping are passed over", dir, borrowed, plain)
 	}
@@ -77,14 +78,14 @@ func TestClaudePingDirBorrowsATrustedDirectory(t *testing.T) {
 func TestClaudePingDirNeverBorrowsWhenTheTranscriptCannotBeDeleted(t *testing.T) {
 	plain := t.TempDir()
 	claudeTrustFixture(t, plain)
-	if dir, borrowed := claudePingDir(false); borrowed || dir != "" {
+	if dir, borrowed := claudePingDir(auth.ClaudeLocation{Dir: os.Getenv("CLAUDE_CONFIG_DIR")}, false); borrowed || dir != "" {
 		t.Fatalf("claudePingDir = %q, %v; want no borrowing", dir, borrowed)
 	}
 }
 
 func TestClaudePingDirWithNothingToBorrow(t *testing.T) {
 	claudeTrustFixture(t)
-	if dir, borrowed := claudePingDir(true); borrowed || dir != "" {
+	if dir, borrowed := claudePingDir(auth.ClaudeLocation{Dir: os.Getenv("CLAUDE_CONFIG_DIR")}, true); borrowed || dir != "" {
 		t.Fatalf("claudePingDir = %q, %v; want the working directory", dir, borrowed)
 	}
 }
@@ -93,7 +94,7 @@ func TestClaudeTriggerShowsTheBorrowedDirectory(t *testing.T) {
 	fakeClaudeHelp(t, claudeHelpWithIsolationFlags)
 	plain := t.TempDir()
 	claudeTrustFixture(t, plain)
-	res, err := NewClaude(config.ProviderConfig{Prompt: "."}).Trigger(context.Background(), true)
+	res, err := NewClaude(testClaudeAccount(config.ProviderConfig{Prompt: "."})).Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,8 +112,9 @@ func TestRemoveClaudePingTranscriptRefusesAnythingButAUUID(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	c := NewClaude(testClaudeAccount(config.ProviderConfig{}))
 	for _, id := range []string{"", "*", "0b7ad3c4-*", "../projects/-Users-me-work/0b7ad3c4-1111-4222-8333-944455556666"} {
-		removeClaudePingTranscript(id)
+		c.removePingTranscript(id)
 		if _, err := os.Stat(keep); err != nil {
 			t.Fatalf("id %q removed a conversation that was not the ping's: %v", id, err)
 		}

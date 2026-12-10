@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wavever/CCLimitPing/internal/config"
 	"github.com/wavever/CCLimitPing/internal/usage"
 )
 
@@ -45,8 +46,8 @@ func newUsageHTTPClient() *http.Client {
 
 // Provider abstracts a single AI coding provider.
 type Provider interface {
-	// Name is the stable identifier ("claude", "codex").
-	Name() string
+	// Account is the configured account this instance serves.
+	Account() config.Account
 	// ReadUsage fetches the current rate-limit snapshot. This is a read-only
 	// call against the provider's usage endpoint and consumes no quota.
 	ReadUsage(ctx context.Context) (*usage.Usage, error)

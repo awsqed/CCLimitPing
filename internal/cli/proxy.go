@@ -18,17 +18,40 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/wavever/CCLimitPing/internal/auth"
 	"github.com/wavever/CCLimitPing/internal/config"
 	"github.com/wavever/CCLimitPing/internal/notify"
 	"github.com/wavever/CCLimitPing/internal/provider"
 	"github.com/wavever/CCLimitPing/internal/usage"
 )
+
+// selectContinueAccount resolves `continue`'s selector to exactly one Claude or
+// Codex account. A bare kind with several configured entries lists the full IDs
+// and stops rather than guessing.
+func selectContinueAccount(cfg config.Config, selector string) (config.Account, error) {
+	if selector == "" || selector == "all" {
+		return config.Account{}, fmt.Errorf("continue needs one account; name kind:name")
+	}
+	accounts, err := selectAccounts(cfg, selector, "claude", "codex")
+	if err != nil {
+		return config.Account{}, err
+	}
+	if len(accounts) != 1 {
+		ids := make([]string, len(accounts))
+		for i, a := range accounts {
+			ids[i] = a.Key.String()
+		}
+		return config.Account{}, fmt.Errorf("continue needs one account; select one explicitly: %s", strings.Join(ids, ", "))
+	}
+	return accounts[0], nil
+}
 
 // newContinueCmd is the standalone `limitping continue <provider>` command: it
 // proxies the provider's interactive CLI and auto-injects the continue message
@@ -40,21 +63,20 @@ import (
 func newContinueCmd() *cobra.Command {
 	text := localizedText()
 	cmd := &cobra.Command{
-		Use:       "continue <provider> [cli args...]",
-		Short:     text.continueShort,
-		Long:      text.continueLong,
-		Args:      cobra.MinimumNArgs(1),
-		ValidArgs: []string{"claude", "codex"},
+		Use:   "continue <selector> [cli args...]",
+		Short: text.continueShort,
+		Long:  text.continueLong,
+		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			providerName := args[0]
-			if providerName != "claude" && providerName != "codex" {
-				return fmt.Errorf("%s %q", text.continueBadProvider, providerName)
-			}
 			cfg, err := config.Load()
 			if err != nil {
 				return err
 			}
-			return runContinueProxy(cmd.Context(), cmd.OutOrStdout(), providerName, args[1:], cfg)
+			account, err := selectContinueAccount(cfg, args[0])
+			if err != nil {
+				return err
+			}
+			return runContinueProxy(cmd.Context(), cmd.OutOrStdout(), account, args[1:], cfg)
 		},
 	}
 	// Stop parsing limitping's own flags at the first positional (the provider),
@@ -144,9 +166,11 @@ func (a *continueArmer) observe(u *usage.Usage, sawLimitMsg bool) bool {
 // the task on its own; the message is only typed when it did not, so the task
 // is never continued twice.
 func watchAndContinue(ctx context.Context, p provider.Provider, inject *sessionInjector, msg string, cfg config.Config, det *limitDetector, lg *proxyLogger, selfResumed func(context.Context) bool) {
-	lg.logf("watcher: polling %s usage every %s", p.Name(), proxyPoll)
+	a := p.Account()
+	id := a.Key.String()
+	lg.logf("watcher: polling %s usage every %s", id, proxyPoll)
 	armer := &continueArmer{weeklyThreshold: cfg.WeeklyThreshold}
-	autoRedeem := providerConfig(cfg, p.Name()).AutoRedeem
+	autoRedeem := a.ProviderConfig.AutoRedeem
 	lastLine := ""
 	logState := func(format string, args ...any) {
 		line := fmt.Sprintf(format, args...)
@@ -178,7 +202,7 @@ func watchAndContinue(ctx context.Context, p provider.Provider, inject *sessionI
 			logState("poll 5h=%.0f%% weekly=%.0f%% limit_reached=%t parked=%t saw_limit_msg=%t",
 				u.FiveHour.UsedPercent, u.Weekly.UsedPercent, u.LimitReached, armer.parked, det.seen())
 		case selfResumed != nil && selfResumed(ctx):
-			lg.logf("RECOVERED 5h=%.0f%% weekly=%.0f%% — %s resumed the task itself; not injecting", u.FiveHour.UsedPercent, u.Weekly.UsedPercent, p.Name())
+			lg.logf("RECOVERED 5h=%.0f%% weekly=%.0f%% — %s resumed the task itself; not injecting", u.FiveHour.UsedPercent, u.Weekly.UsedPercent, id)
 			lastLine = ""
 			det.reset()
 		default:
@@ -187,7 +211,7 @@ func watchAndContinue(ctx context.Context, p provider.Provider, inject *sessionI
 			inject.typeAndSubmit(msg, proxyInjectSettle)
 			det.reset()
 			if cfg.Notify {
-				notify.Notify(p.Name()+": 5h limit recovered", "Sent “"+msg+"” to resume the task")
+				notify.Notify(id+": 5h limit recovered", "Sent “"+msg+"” to resume the task")
 			}
 		}
 
@@ -210,7 +234,7 @@ func watchAndContinue(ctx context.Context, p provider.Provider, inject *sessionI
 // claudeSelfResumeGrace — or once Claude Code says it will not resume — the
 // proxy types the message as it always has; that is also what happens with a
 // Claude Code too old to resume on its own, merely a little later.
-func claudeSelfResumed(ctx context.Context, det *limitDetector, pid int, lg *proxyLogger) bool {
+func claudeSelfResumed(ctx context.Context, det *limitDetector, pid int, lg *proxyLogger, loc auth.ClaudeLocation) bool {
 	deadline := time.Now().Add(claudeSelfResumeGrace)
 	lg.logf("recovered: waiting up to %s for Claude Code to resume the task itself", claudeSelfResumeGrace)
 	for {
@@ -220,10 +244,16 @@ func claudeSelfResumed(ctx context.Context, det *limitDetector, pid int, lg *pro
 		if det.nativeContinued() {
 			return true
 		}
-		if sessions, err := claudeSessions(ctx); err == nil {
-			for _, s := range sessions {
-				if s.PID == pid && s.Busy() {
-					return true
+		// An explicit-store account is judged only by the proxied TUI's own
+		// resumed/declined lines: `claude agents` would run against a store this
+		// child does not use. The default store can also be asked about its
+		// sessions, with the native environment, and only this child PID counts.
+		if loc.DefaultStore {
+			if sessions, err := claudeSessions(ctx, loc); err == nil {
+				for _, s := range sessions {
+					if s.PID == pid && s.Busy() {
+						return true
+					}
 				}
 			}
 		}
@@ -289,15 +319,10 @@ func (s *sessionInjector) submit() {
 }
 
 // continueMessage is the per-provider message injected on recovery, defaulting
-// to "continue" when unset.
-func continueMessage(cfg config.Config, providerName string) string {
-	var m string
-	switch providerName {
-	case "claude":
-		m = cfg.Claude.ContinuePrompt
-	case "codex":
-		m = cfg.Codex.ContinuePrompt
-	}
+// to "continue" when unset. The account it comes from is resolved the same way
+// the rest of the pre-account runtime resolves a provider.
+func continueMessage(cfg config.Config, account config.Account) string {
+	m := account.ProviderConfig.ContinuePrompt
 	if m == "" {
 		return "continue"
 	}
@@ -565,15 +590,17 @@ func (c *claudeLimitQuestionConfirmer) confirm() {
 // proxied TUI owns stdout.
 type proxyLogger struct{ w io.Writer }
 
-func newProxyLogger() *proxyLogger {
+func newProxyLogger(key config.AccountKey) *proxyLogger {
 	dir, err := config.Dir()
 	if err != nil {
 		return &proxyLogger{}
 	}
+	root := filepath.Join(dir, "continue")
+	path := filepath.Join(key.StatePath(root), "continue.log")
+	dir = filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return &proxyLogger{}
 	}
-	path := filepath.Join(dir, "continue.log")
 	rotateLog(path, proxyLogMaxBytes)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {

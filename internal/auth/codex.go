@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 )
@@ -19,9 +18,10 @@ const codexOAuthClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 const codexTokenEndpoint = "https://auth.openai.com/oauth/token"
 
-// CodexAuth loads and refreshes the Codex OAuth tokens stored in
-// ~/.codex/auth.json (or $CODEX_HOME/auth.json).
+// CodexAuth loads and refreshes the Codex OAuth tokens stored in one account's
+// auth.json.
 type CodexAuth struct {
+	home      string
 	mu        sync.Mutex
 	access    string
 	refresh   string
@@ -29,7 +29,8 @@ type CodexAuth struct {
 	raw       map[string]any // full auth.json, preserved on write-back
 }
 
-func NewCodexAuth() *CodexAuth { return &CodexAuth{} }
+// NewCodexAuth returns an empty holder for the given resolved Codex home.
+func NewCodexAuth(home string) *CodexAuth { return &CodexAuth{home: home} }
 
 // Token returns a cached access token, loading from auth.json on first use.
 func (a *CodexAuth) Token(ctx context.Context) (string, error) {
@@ -118,33 +119,18 @@ func (a *CodexAuth) Refresh(ctx context.Context) (string, error) {
 	return a.access, nil
 }
 
-// CodexHome is the directory the Codex CLI keeps its state in: $CODEX_HOME when
-// set, else ~/.codex. auth.json, config.toml, hooks.json and the session
-// rollouts all live under it.
-func CodexHome() (string, error) {
-	if h := strings.TrimSpace(os.Getenv("CODEX_HOME")); h != "" {
-		return h, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".codex"), nil
+// CodexEnv adjusts a child environment to one Codex account's home, always
+// setting CODEX_HOME so the CLI never falls back to an ambient login.
+func CodexEnv(base []string, home string) []string {
+	return OverrideEnv(base, map[string]string{"CODEX_HOME": home})
 }
 
-func codexAuthPath() (string, error) {
-	dir, err := CodexHome()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "auth.json"), nil
+func codexAuthPath(home string) string {
+	return filepath.Join(home, "auth.json")
 }
 
 func (a *CodexAuth) loadLocked() error {
-	path, err := codexAuthPath()
-	if err != nil {
-		return err
-	}
+	path := codexAuthPath(a.home)
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("codex credentials not found at %s: %w", path, err)
@@ -183,10 +169,7 @@ func (a *CodexAuth) persistLocked(idToken string) {
 	}
 	a.raw["last_refresh"] = time.Now().UTC().Format(time.RFC3339)
 
-	path, err := codexAuthPath()
-	if err != nil {
-		return
-	}
+	path := codexAuthPath(a.home)
 	blob, err := json.MarshalIndent(a.raw, "", "  ")
 	if err != nil {
 		return

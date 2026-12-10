@@ -84,6 +84,7 @@ type cliText struct {
 
 	pingShort       string
 	pingLong        string
+	providerFlag    string
 	pingDryRunFlag  string
 	pingWouldRunFmt string // provider, command
 	pingSendingFmt  string // provider, spinner frame, elapsed
@@ -96,6 +97,7 @@ type cliText struct {
 	watchDryRunFlag        string
 	watchLiveFlag          string
 	watchAlreadyRunningFmt string
+	watchLockedUnknownFmt  string
 
 	scheduleShort      string
 	scheduleLong       string
@@ -154,30 +156,36 @@ type cliText struct {
 	bgLogsLinesFlag  string
 
 	// bg runtime (stdout) strings.
-	bgHintStart          string
-	bgHintManage         string
-	bgNotRunning         string
-	bgClearedStaleFmt    string
-	bgRunningFmt         string
-	bgFieldWatching      string
-	bgFieldUptime        string
-	bgFieldStarted       string
-	bgFieldLogs          string
-	bgFieldPings         string
-	bgFieldNextPing      string
-	bgNextPingFmt        string
-	bgPingNone           string
-	bgPingSummaryFmt     string
-	bgPingShowingLastFmt string
-	bgPingSucceeded      string
-	bgPingFailed         string
-	bgPingDryRun         string
-	bgStartedFmt         string
-	bgLogPathFmt         string
-	bgStartFollowUp      string
-	bgStopWasStaleFmt    string
-	bgStoppedFmt         string
-	bgNoLogYetFmt        string
+	bgHintStart                 string
+	bgHintManage                string
+	bgNotRunning                string
+	bgClearedStaleFmt           string
+	bgStaleFmt                  string
+	bgLockedElsewhereFmt        string
+	bgLockedElsewhereUnknownFmt string
+	bgRunningFmt                string
+	bgFieldWatching             string
+	bgFieldUptime               string
+	bgFieldStarted              string
+	bgFieldLogs                 string
+	bgFieldPings                string
+	bgFieldNextPing             string
+	bgNextPingFmt               string
+	bgPingNone                  string
+	bgPingSummaryFmt            string
+	bgPingShowingLastFmt        string
+	bgPingSucceeded             string
+	bgPingFailed                string
+	bgPingDryRun                string
+	bgStartedFmt                string
+	bgLogPathFmt                string
+	bgStartFollowUp             string
+	bgStopWasStaleFmt           string
+	bgStoppedFmt                string
+	bgStopTimeoutFmt            string
+	bgAccountRemovedFmt         string
+	bgAccountStoreChangedFmt    string
+	bgNoLogYetFmt               string
 
 	configShort     string
 	configInitShort string
@@ -197,10 +205,12 @@ type cliText struct {
 
 	hooksStatusShort     string
 	hooksStatusLineFmt   string // provider, state word, config path
+	hooksNoAccounts      string
 	hooksStateOff        string
 	hooksStateOK         string
 	hooksStateOutdated   string
 	hooksStateMissing    string
+	hooksStateInvalid    string
 	hooksMissingFmt      string // provider, config path, provider
 	hooksOutdatedFmt     string // provider, provider
 	hooksTrustUnknownFmt string // error
@@ -359,13 +369,15 @@ The 'today', 'week' and 'month' lines total the tokens this machine's Claude Cod
 	pingLong: `Trigger a rate-limit window immediately by sending the minimal message for the selected provider.
 
 Arguments:
-  provider  Optional. One of: claude, codex, opencode-go, all.
-            Defaults to all, which pings every enabled provider.
+  selector  Optional. A kind (claude, codex, opencode-go) selects every account
+            of that kind; kind:name selects one account. Defaults to all, which
+            pings every enabled account.
 
 Examples:
   limitping ping
   limitping p claude
   limitping ping codex --dry-run`,
+	providerFlag:    "select an account (kind or kind:name)",
 	pingDryRunFlag:  "print the command without sending",
 	pingWouldRunFmt: "%-7s would run: %s\n",
 	pingSendingFmt:  "\r%-7s %c sending… %s",
@@ -377,14 +389,15 @@ Examples:
 	watchLong: `Run the foreground daemon. When a provider's 5h window resets, limitping sends the minimal message to start the next window.
 
 Arguments:
-  provider  Optional. One of: claude, codex, opencode-go, all.
-            Defaults to all, which watches every enabled provider.
+  selector  Optional. A kind (claude, codex, opencode-go) selects every account
+            of that kind; kind:name selects one account. Defaults to all, which
+            watches every enabled account.
 
 Active hours: set active_hours = "07:00-22:00" at the top level to apply it to
 every provider, or under a provider to override it for that provider only.
 Outside the range, watch waits for the next start instead of pinging.
 
-Reset credits (Codex reset credits, Claude reset cards): set auto_redeem = true under [claude] or [codex] in the config and watch also spends a banked reset that is about to lapse — within 24h when there is usage worth reclaiming, or in its final hour. Off by default because redeeming is irreversible; 'limitping redeem' spends one by hand.
+Reset credits (Codex reset credits, Claude reset cards): set auto_redeem = true under a [[claude]] or [[codex]] account in the config and watch also spends a banked reset that is about to lapse — within 24h when there is usage worth reclaiming, or in its final hour. Off by default because redeeming is irreversible; 'limitping redeem' spends one by hand.
 
 Examples:
   limitping watch
@@ -393,14 +406,16 @@ Examples:
   limitping watch --dry-run`,
 	watchDryRunFlag:        "log when pings would fire without sending them",
 	watchLiveFlag:          "show a live heartbeat/status line while watching (uses more power)",
-	watchAlreadyRunningFmt: "watch already running (pid %d, provider %s%s, started %s); stop it before starting another watcher",
+	watchAlreadyRunningFmt: "watch already running for %s (pid %d%s, started %s); stop it before starting another watcher",
+	watchLockedUnknownFmt:  "watch already running for %s; stop it before starting another watcher",
 
 	scheduleShort: "Run scheduled pings at fixed intervals or daily times",
 	scheduleLong: `Run scheduled pings for the selected provider. Unlike watch, this follows your wall-clock schedule instead of waiting for the provider's reset time.
 
 Arguments:
-  provider  Optional. One of: claude, codex, opencode-go, all.
-            Defaults to all, which pings every enabled provider.
+  selector  Optional. A kind (claude, codex, opencode-go) selects every account
+            of that kind; kind:name selects one account. Defaults to all, which
+            pings every enabled account.
 
 Examples:
   limitping schedule codex --at 05:00
@@ -417,17 +432,18 @@ Examples:
 	continueLong: `Launch a provider's interactive CLI through limitping. Your terminal is passed straight through — you drive Codex / Claude Code exactly as usual — while limitping watches usage in the background and, when the 5h limit recovers after being hit, sends your continue message so a long task resumes itself instead of sitting parked.
 
 Arguments:
-  provider     Required. One of: claude, codex.
-  cli args...  Optional. Any flags after the provider are forwarded to the CLI
-               verbatim, e.g. 'limitping continue codex --yolo'.
+  selector     Required. A Claude or Codex kind (only when it has one account)
+               or kind:name for exactly one account.
+  cli args...  Optional. Any flags after the selector are forwarded to the CLI
+               verbatim, e.g. 'limitping continue codex:default --yolo'.
 
 The continue message is per-provider continue_prompt in the config (default "continue"; set it to e.g. "继续任务"). Quit from inside the CLI to exit.
 
-Reset credits (Codex reset credits, Claude reset cards): set auto_redeem = true under [claude] or [codex] in the config and the same background watcher also spends a banked reset that is about to lapse — within 24h when there is usage worth reclaiming, or in its final hour — so a parked session can resume without waiting for the window. Off by default because redeeming is irreversible; 'limitping redeem' spends one by hand.
+Reset credits (Codex reset credits, Claude reset cards): set auto_redeem = true under a [[claude]] or [[codex]] account in the config and the same background watcher also spends a banked reset that is about to lapse — within 24h when there is usage worth reclaiming, or in its final hour — so a parked session can resume without waiting for the window. Off by default because redeeming is irreversible; 'limitping redeem' spends one by hand.
 
 Examples:
   limitping continue codex
-  limitping continue codex --yolo
+  limitping continue codex:default --yolo
   limitping continue claude --dangerously-skip-permissions`,
 	continueBadProvider: "invalid provider (want claude or codex):",
 	continueStartedFmt:  "Proxying %s with auto-continue on 5h-limit recovery (message: %q). Use it as usual; quit from inside the CLI to exit.\n",
@@ -436,9 +452,9 @@ Examples:
 	redeemLong: `Consume one of the reset credits shown by 'limitping status' — a Codex reset credit or a Claude reset card — resetting the rate-limit windows it covers.
 
 Arguments:
-  provider  Optional. One of: claude, codex.
-            Defaults to whichever enabled provider holds a reset; when both
-            do, name one.
+  selector  Optional. A Claude or Codex kind (every account of that kind) or
+            kind:name for one account. Defaults to the enabled accounts; when
+            more than one holds a reset, name one.
 
 Redeeming is irreversible. For Codex the credit closest to expiring is spent; for Claude, the card Anthropic has queued next is spent. Either backend refuses — spending nothing — when the reset has nothing to act on: Codex when no window is eligible, Claude when the card only works at a usage limit and you are not at one.
 
@@ -446,7 +462,7 @@ A reset is only worth spending when the windows it restores are well used, so re
 
 When a redemption cannot be confirmed — a timeout, a lost connection, or a backend that has not settled it yet — it may still go through: check 'limitping status' first. Running redeem again is safe either way, because it repeats that same request rather than making a new one, so it can never spend a second reset.
 
-Set auto_redeem = true under [claude] or [codex] in the config to let 'watch' and 'continue' spend a reset on their own once it is close to expiring (within 24h with real usage to reclaim, or in its final hour; a card that only works at a usage limit waits until you are at one).
+Set auto_redeem = true under a [[claude]] or [[codex]] account in the config to let 'watch' and 'continue' spend a reset on their own once it is close to expiring (within 24h with real usage to reclaim, or in its final hour; a card that only works at a usage limit waits until you are at one).
 
 Examples:
   limitping redeem --dry-run
@@ -485,14 +501,15 @@ Subcommands:
   status             show whether it's running (this is also what bare 'bg' prints)
   logs               show its log output (-f to follow, -n N for the last N lines)
 
-Only one watcher runs at a time, foreground or background. The background process detaches into its own session, so it survives the terminal closing — but it does not restart on reboot (use a launchd/systemd agent for start-at-login).`,
+Only one background watcher runs per config directory; account selections that do not overlap can run alongside a foreground watch. The background process detaches into its own session, so it survives the terminal closing — but it does not restart on reboot (use a launchd/systemd agent for start-at-login).`,
 	bgExample:    "  limitping bg start          # start in the background\n  limitping bg start codex    # only Codex\n  limitping bg status         # is it running?  (same as: limitping bg)\n  limitping bg logs -f        # follow the log\n  limitping bg stop           # stop it",
 	bgStartShort: "Start watch as a background process",
 	bgStartLong: `Launch the watch daemon in the background (detached from the terminal) and return immediately, freeing your shell. Output goes to a log file under the config directory.
 
 Arguments:
-  provider  Optional. One of: claude, codex, opencode-go, all.
-            Defaults to all, which watches every enabled provider.
+  selector  Optional. A kind (claude, codex, opencode-go) selects every account
+            of that kind; kind:name selects one account. Defaults to all, which
+            watches every enabled account.
 
 Examples:
   limitping bg start
@@ -504,30 +521,36 @@ Examples:
 	bgLogsFollowFlag: "follow the log output (like tail -f)",
 	bgLogsLinesFlag:  "number of trailing log lines to show",
 
-	bgHintStart:          "Start it with: limitping bg start [claude|codex|opencode-go] [--dry-run]",
-	bgHintManage:         "Manage it with: limitping bg logs -f  |  limitping bg stop",
-	bgNotRunning:         "Background watch: not running.",
-	bgClearedStaleFmt:    "Background watch: not running (cleared stale pid %d).\n",
-	bgRunningFmt:         "Background watch: running (pid %d).\n",
-	bgFieldWatching:      "watching",
-	bgFieldUptime:        "uptime",
-	bgFieldStarted:       "started",
-	bgFieldLogs:          "logs",
-	bgFieldPings:         "ping history",
-	bgFieldNextPing:      "next ping",
-	bgNextPingFmt:        "  %s: %s (in %s)\n",
-	bgPingNone:           "none recorded since this watcher started",
-	bgPingSummaryFmt:     "%d total (%d succeeded, %d failed, %d dry-run)\n",
-	bgPingShowingLastFmt: "showing last %d",
-	bgPingSucceeded:      "succeeded",
-	bgPingFailed:         "failed",
-	bgPingDryRun:         "dry-run",
-	bgStartedFmt:         "Started background watch (pid %d, provider %s%s).\n",
-	bgLogPathFmt:         "Logs: %s\n",
-	bgStartFollowUp:      "Check status with `limitping bg status`; stop with `limitping bg stop`.",
-	bgStopWasStaleFmt:    "Background watch was not running (cleared stale pid %d).\n",
-	bgStoppedFmt:         "Stopped background watch (pid %d).\n",
-	bgNoLogYetFmt:        "No log file yet at %s\n",
+	bgHintStart:                 "Start it with: limitping bg start [claude|codex|opencode-go] [--dry-run]",
+	bgHintManage:                "Manage it with: limitping bg logs -f  |  limitping bg stop",
+	bgNotRunning:                "Background watch: not running.",
+	bgClearedStaleFmt:           "Background watch: not running (cleared stale pid %d).\n",
+	bgStaleFmt:                  "Background watch: not running (stale pid %d; state retained).\n",
+	bgLockedElsewhereFmt:        "Background watch: state names pid %d but an account lock is held by pid %d; not signalling or starting",
+	bgLockedElsewhereUnknownFmt: "Background watch: state names pid %d but another process holds an account lock; not signalling or starting",
+	bgRunningFmt:                "Background watch: running (pid %d).\n",
+	bgFieldWatching:             "watching",
+	bgFieldUptime:               "uptime",
+	bgFieldStarted:              "started",
+	bgFieldLogs:                 "logs",
+	bgFieldPings:                "ping history",
+	bgFieldNextPing:             "next ping",
+	bgNextPingFmt:               "  %s: %s (in %s)\n",
+	bgPingNone:                  "none recorded since this watcher started",
+	bgPingSummaryFmt:            "%d total (%d succeeded, %d failed, %d dry-run)\n",
+	bgPingShowingLastFmt:        "showing last %d",
+	bgPingSucceeded:             "succeeded",
+	bgPingFailed:                "failed",
+	bgPingDryRun:                "dry-run",
+	bgStartedFmt:                "Started background watch (pid %d, provider %s%s).\n",
+	bgLogPathFmt:                "Logs: %s\n",
+	bgStartFollowUp:             "Check status with `limitping bg status`; stop with `limitping bg stop`.",
+	bgStopWasStaleFmt:           "Background watch was not running (cleared stale pid %d).\n",
+	bgStoppedFmt:                "Stopped background watch (pid %d).\n",
+	bgStopTimeoutFmt:            "background watch pid %d did not exit within 5s; state retained\n",
+	bgAccountRemovedFmt:         "  %s: removed from config\n",
+	bgAccountStoreChangedFmt:    "  %s: credential store changed; restart background watch\n",
+	bgNoLogYetFmt:               "No log file yet at %s\n",
 
 	configShort:     "Manage the configuration file",
 	configInitShort: "Write a default config file",
@@ -537,12 +560,13 @@ Examples:
 	hooksShort: "Manage Claude/Codex hooks for accurate active-session detection",
 	hooksLong: `Manage the hooks that let limitping tell whether a Claude Code or Codex session is actually mid-turn (rather than merely running).
 
-When installed, limitping defers its ping while you're actively working and resumes once the turn ends. Without them, Claude Code's own session list ('claude agents') answers the same question for Claude, and Codex's own session log (~/.codex/sessions) answers it for Codex. The install script sets these hooks up automatically; 'limitping hooks status' checks they are still installed, current and — for Codex — trusted.`,
+When installed, limitping defers its ping while you're actively working and resumes once the turn ends. Without them, Claude accounts report no active task, and Codex's own session log (the account's sessions directory) answers for Codex. The install script registers hooks when the native CLI directory exists; 'limitping hooks install' covers every configured account, and 'limitping hooks status' checks they are still installed, current and — for Codex — trusted.`,
 	hooksInstallShort: "Register limitping's hooks in the Claude/Codex configs",
-	hooksInstallLong: `Register limitping's hooks in ~/.claude/settings.json and ~/.codex/hooks.json (existing settings are preserved; a .bak backup is written).
+	hooksInstallLong: `Register limitping's hooks in each Claude account's settings.json and each Codex account's hooks.json inside its credential_dir (existing settings are preserved; a .bak backup is written).
 
 Arguments:
-  provider  Optional. One of: claude, codex, all. Defaults to all.
+  selector  Optional. A kind (claude, codex) for every account of that kind,
+            kind:name for one account, or all. Defaults to all.
 
 Claude Code loads its hooks automatically. Codex requires a one-time trust: run /hooks inside Codex to enable them.
 
@@ -550,10 +574,11 @@ Examples:
   limitping hooks install
   limitping hooks install claude`,
 	hooksUninstallShort: "Remove limitping's hooks from the Claude/Codex configs",
-	hooksUninstallLong: `Remove only limitping's hook entries from ~/.claude/settings.json and ~/.codex/hooks.json, leaving your other hooks untouched (a .bak backup is written).
+	hooksUninstallLong: `Remove only limitping's hook entries from each Claude account's settings.json and each Codex account's hooks.json inside its credential_dir, leaving your other hooks untouched (a .bak backup is written).
 
 Arguments:
-  provider  Optional. One of: claude, codex, all. Defaults to all.
+  selector  Optional. A kind (claude, codex) for every account of that kind,
+            kind:name for one account, or all. Defaults to all.
 
 Examples:
   limitping hooks uninstall
@@ -565,10 +590,12 @@ Examples:
 
 	hooksStatusShort:     "Check that the Claude/Codex hooks are installed, current and (Codex) trusted",
 	hooksStatusLineFmt:   "%-7s %s  (%s)\n",
+	hooksNoAccounts:      "no hook-capable accounts configured\n",
 	hooksStateOff:        "not installed",
 	hooksStateOK:         "installed",
 	hooksStateOutdated:   "outdated",
 	hooksStateMissing:    "missing",
+	hooksStateInvalid:    "invalid",
 	hooksMissingFmt:      "⚠ %s hooks are gone from %s (another tool may have rewritten it) — run `limitping hooks install %s`\n",
 	hooksOutdatedFmt:     "⚠ %s hooks are out of date — run `limitping hooks install %s`\n",
 	hooksTrustUnknownFmt: "        could not ask Codex whether it trusts them: %v\n",
@@ -701,13 +728,14 @@ var zhText = cliText{
 	pingLong: `通过向指定 Provider 发送最小消息，立即触发一个限额窗口。
 
 参数:
-  provider  可选。取值: claude、codex、opencode-go、all。
-            默认是 all，会 ping 所有已启用的 Provider。
+  selector  可选。种类 claude、codex 或 opencode-go 会选择该类型的所有账户；
+            kind:name 选择一个账户。默认是 all，会 ping 所有已启用的账户。
 
 示例:
   limitping ping
   limitping p claude
   limitping ping codex --dry-run`,
+	providerFlag:    "选择账户（kind 或 kind:name）",
 	pingDryRunFlag:  "只打印将执行的命令，不真正发送",
 	pingWouldRunFmt: "%-7s 将执行: %s\n",
 	pingSendingFmt:  "\r%-7s %c 发送中… %s",
@@ -719,13 +747,13 @@ var zhText = cliText{
 	watchLong: `以前台守护方式运行。某个 Provider 的 5h 窗口重置后，limitping 会发送最小消息来开启下一个窗口。
 
 参数:
-  provider  可选。取值: claude、codex、opencode-go、all。
-            默认是 all，会监测所有已启用的 Provider。
+  selector  可选。种类 claude、codex 或 opencode-go 会选择该类型的所有账户；
+            kind:name 选择一个账户。默认是 all，会监测所有已启用的账户。
 
-活动时段: 在顶层设置 active_hours = "07:00-22:00" 会应用到所有 Provider；在某个
-Provider 下设置则只覆盖该 Provider。时段外 watch 会等到下一次开始，不会 ping。
+活动时段: 在顶层设置 active_hours = "07:00-22:00" 会应用到所有账户；在某个
+账户下设置则只覆盖该账户。时段外 watch 会等到下一次开始，不会 ping。
 
-重置卡（Codex 重置卡、Claude 重置卡）: 在配置的 [claude] 或 [codex] 下设置 auto_redeem = true，watch 还会在重置卡临近过期时自动用掉它——剩余有效期 24h 内且确实有用量可回收，或进入最后 1 小时。因为兑换不可撤销，默认关闭；手动兑换用 'limitping redeem'。
+重置卡（Codex 重置卡、Claude 重置卡）: 在配置的 [[claude]] 或 [[codex]] 账户下设置 auto_redeem = true，watch 还会在重置卡临近过期时自动用掉它——剩余有效期 24h 内且确实有用量可回收，或进入最后 1 小时。因为兑换不可撤销，默认关闭；手动兑换用 'limitping redeem'。
 
 示例:
   limitping watch
@@ -734,14 +762,15 @@ Provider 下设置则只覆盖该 Provider。时段外 watch 会等到下一次�
   limitping watch --dry-run`,
 	watchDryRunFlag:        "只记录何时会触发，不真正发送",
 	watchLiveFlag:          "显示实时心电图状态行（会增加耗电）",
-	watchAlreadyRunningFmt: "watch 已在运行（pid %d，Provider %s%s，启动于 %s）；请先停止已有 watcher 再启动新的",
+	watchAlreadyRunningFmt: "watch 已在运行：%s（pid %d%s，启动于 %s）；请先停止已有 watcher 再启动新的",
+	watchLockedUnknownFmt:  "watch 已在运行：%s；请先停止已有 watcher 再启动新的",
 
 	scheduleShort: "按固定间隔或每日指定时间执行 ping",
 	scheduleLong: `按用户指定的时间表执行 ping。它和 watch 不同: schedule 跟随你的墙钟时间,不会等待 Provider 的限额重置时刻。
 
 参数:
-  provider  可选。取值: claude、codex、opencode-go、all。
-            默认是 all，会 ping 所有已启用的 Provider。
+  selector  可选。种类 claude、codex 或 opencode-go 会选择该类型的所有账户；
+            kind:name 选择一个账户。默认是 all，会 ping 所有已启用的账户。
 
 示例:
   limitping schedule codex --at 05:00
@@ -758,17 +787,18 @@ Provider 下设置则只覆盖该 Provider。时段外 watch 会等到下一次�
 	continueLong: `通过 limitping 启动该 Provider 的交互式 CLI。你的终端会被原样透传——照常使用 Codex / Claude Code——同时 limitping 在后台监测用量，当 5h 限额（曾打满）恢复时自动发送续跑消息，让长任务自己接着跑，而不是停在限额处。
 
 参数:
-  provider     必填。取值: claude、codex。
-  cli args...  可选。Provider 后面的参数会原样转发给该 CLI，例如
-               'limitping continue codex --yolo'。
+  selector     必填。只有一个账户时可用种类 claude/codex，或用
+               kind:name 指定一个账户。
+  cli args...  可选。选择器后面的参数会原样转发给该 CLI，例如
+               'limitping continue codex:work --yolo'。
 
-续跑消息取配置中各 Provider 的 continue_prompt（默认 "continue"，可改成如 "继续任务"）。退出请用该 CLI 自带的退出方式。
+续跑消息取该账户的 continue_prompt（默认 "continue"，可改成如 "继续任务"）。退出请用该 CLI 自带的退出方式。
 
-重置卡（Codex 重置卡、Claude 重置卡）: 在配置的 [claude] 或 [codex] 下设置 auto_redeem = true，后台的同一个 watcher 还会在重置卡临近过期时自动用掉它——剩余有效期 24h 内且确实有用量可回收，或进入最后 1 小时——这样停在限额处的会话不必干等窗口重置。因为兑换不可撤销，默认关闭；手动兑换用 'limitping redeem'。
+重置卡（Codex 重置卡、Claude 重置卡）: 在配置的 [[claude]] 或 [[codex]] 账户下设置 auto_redeem = true，后台的同一个 watcher 还会在重置卡临近过期时自动用掉它——剩余有效期 24h 内且确实有用量可回收，或进入最后 1 小时——这样停在限额处的会话不必干等窗口重置。因为兑换不可撤销，默认关闭；手动兑换用 'limitping redeem'。
 
 示例:
   limitping continue codex
-  limitping continue codex --yolo
+  limitping continue codex:default --yolo
   limitping continue claude --dangerously-skip-permissions`,
 	continueBadProvider: "无效的 Provider（应为 claude 或 codex）：",
 	continueStartedFmt:  "正在代理 %s，5h 限额恢复后会自动续跑（消息：%q）。照常使用；退出请用该 CLI 自带的退出方式。\n",
@@ -777,8 +807,8 @@ Provider 下设置则只覆盖该 Provider。时段外 watch 会等到下一次�
 	redeemLong: `消耗一张 'limitping status' 中显示的重置卡（Codex 重置卡或 Claude 重置卡），重置它能覆盖的限额窗口。
 
 参数:
-  provider  可选。取值: claude、codex。
-            默认用持有重置卡的那个已启用 Provider；两边都有时需指明。
+  provider  可选。取值: claude、codex 或 kind:name。
+            默认用持有重置卡的那个已启用账户；不止一个时需指明。
 
 兑换不可撤销。Codex 用的是最快过期的那张；Claude 用的是 Anthropic 排在最前面的那张。重置无事可做时两边后端都会拒绝且不消耗卡：Codex 是当前没有可重置的窗口，Claude 是这张卡仅在触顶时可用而你尚未触顶。
 
@@ -786,7 +816,7 @@ Provider 下设置则只覆盖该 Provider。时段外 watch 会等到下一次�
 
 兑换结果无法确认时（超时、连接中断，或后端尚未结算），它仍可能已经生效：请先看 'limitping status'。无论如何再次运行 redeem 都是安全的 —— 它会重发同一个请求而不是新建一个，因此绝不会多用掉一张。
 
-在配置的 [claude] 或 [codex] 下设置 auto_redeem = true，可让 'watch' 和 'continue' 在卡临近过期时自动使用（剩余有效期 24h 内且确实有用量可回收，或进入最后 1 小时；仅在触顶时可用的卡会等到真正触顶再用）。
+在配置的 [[claude]] 或 [[codex]] 账户下设置 auto_redeem = true，可让 'watch' 和 'continue' 在卡临近过期时自动使用（剩余有效期 24h 内且确实有用量可回收，或进入最后 1 小时；仅在触顶时可用的卡会等到真正触顶再用）。
 
 示例:
   limitping redeem --dry-run
@@ -820,19 +850,19 @@ Provider 下设置则只覆盖该 Provider。时段外 watch 会等到下一次�
 	bgLong: `以脱离终端的方式在后台运行 watch 守护进程，关闭终端后仍会在每个 5h 窗口重置时持续 ping。
 
 子命令:
-  start [provider]   启动后台监听（也支持 --dry-run）
+  start [selector]   启动后台监听（也支持 --dry-run）
   stop               停止后台监听
   status             查看是否在运行（直接运行 bg 也是这个）
   logs               查看日志（-f 持续跟踪，-n N 查看最后 N 行）
 
-同一时间只会运行一个监听（前台或后台）。后台进程会脱离到独立会话，关闭终端后依然存活——但开机不会自启（如需开机自启，请使用 launchd/systemd 等服务）。`,
+每个配置目录只会运行一个后台监听；账户选择不重叠的前台 watch 可以同时存在。后台进程会脱离到独立会话，关闭终端后依然存活——但开机不会自启（如需开机自启，请使用 launchd/systemd 等服务）。`,
 	bgExample:    "  limitping bg start          # 在后台启动\n  limitping bg start codex    # 只监测 Codex\n  limitping bg status         # 是否在运行?(等同于 limitping bg)\n  limitping bg logs -f        # 持续查看日志\n  limitping bg stop           # 停止",
 	bgStartShort: "以后台进程方式启动 watch",
 	bgStartLong: `在后台（脱离终端）启动 watch 守护进程并立即返回，释放当前终端。输出会写入配置目录下的日志文件。
 
 参数:
-  provider  可选。取值: claude、codex、opencode-go、all。
-            默认是 all，会监测所有已启用的 Provider。
+  selector  可选。种类 claude、codex 或 opencode-go 会选择该类型的所有账户；
+            kind:name 选择一个账户。默认是 all，会监测所有已启用的账户。
 
 示例:
   limitping bg start
@@ -844,30 +874,36 @@ Provider 下设置则只覆盖该 Provider。时段外 watch 会等到下一次�
 	bgLogsFollowFlag: "持续跟踪日志输出（类似 tail -f）",
 	bgLogsLinesFlag:  "显示最后多少行日志",
 
-	bgHintStart:          "启动: limitping bg start [claude|codex|opencode-go] [--dry-run]",
-	bgHintManage:         "管理: limitping bg logs -f  |  limitping bg stop",
-	bgNotRunning:         "后台监听：未在运行。",
-	bgClearedStaleFmt:    "后台监听：未在运行（已清理失效的 pid %d）。\n",
-	bgRunningFmt:         "后台监听：正在运行（pid %d）。\n",
-	bgFieldWatching:      "监测",
-	bgFieldUptime:        "运行时长",
-	bgFieldStarted:       "启动于",
-	bgFieldLogs:          "日志",
-	bgFieldPings:         "ping 记录",
-	bgFieldNextPing:      "下次 ping",
-	bgNextPingFmt:        "  %s：%s（还有 %s）\n",
-	bgPingNone:           "本次后台监听启动后暂无记录",
-	bgPingSummaryFmt:     "共 %d 次（成功 %d，失败 %d，dry-run %d）\n",
-	bgPingShowingLastFmt: "显示最近 %d 条",
-	bgPingSucceeded:      "成功",
-	bgPingFailed:         "失败",
-	bgPingDryRun:         "dry-run",
-	bgStartedFmt:         "已在后台启动监听（pid %d，Provider %s%s）。\n",
-	bgLogPathFmt:         "日志：%s\n",
-	bgStartFollowUp:      "用 `limitping bg status` 查看状态，用 `limitping bg stop` 停止。",
-	bgStopWasStaleFmt:    "后台监听原本未在运行（已清理失效的 pid %d）。\n",
-	bgStoppedFmt:         "已停止后台监听（pid %d）。\n",
-	bgNoLogYetFmt:        "暂无日志文件：%s\n",
+	bgHintStart:                 "启动: limitping bg start [claude|codex|opencode-go] [--dry-run]",
+	bgHintManage:                "管理: limitping bg logs -f  |  limitping bg stop",
+	bgNotRunning:                "后台监听：未在运行。",
+	bgClearedStaleFmt:           "后台监听：未在运行（已清理失效的 pid %d）。\n",
+	bgStaleFmt:                  "后台监听：未在运行（pid %d 已失效，状态保留）。\n",
+	bgLockedElsewhereFmt:        "后台监听：状态记录的 pid 为 %d，但账户锁由 pid %d 持有；不发送信号也不启动",
+	bgLockedElsewhereUnknownFmt: "后台监听：状态记录的 pid 为 %d，但另一个进程持有账户锁；不发送信号也不启动",
+	bgRunningFmt:                "后台监听：正在运行（pid %d）。\n",
+	bgFieldWatching:             "监测",
+	bgFieldUptime:               "运行时长",
+	bgFieldStarted:              "启动于",
+	bgFieldLogs:                 "日志",
+	bgFieldPings:                "ping 记录",
+	bgFieldNextPing:             "下次 ping",
+	bgNextPingFmt:               "  %s：%s（还有 %s）\n",
+	bgPingNone:                  "本次后台监听启动后暂无记录",
+	bgPingSummaryFmt:            "共 %d 次（成功 %d，失败 %d，dry-run %d）\n",
+	bgPingShowingLastFmt:        "显示最近 %d 条",
+	bgPingSucceeded:             "成功",
+	bgPingFailed:                "失败",
+	bgPingDryRun:                "dry-run",
+	bgStartedFmt:                "已在后台启动监听（pid %d，Provider %s%s）。\n",
+	bgLogPathFmt:                "日志：%s\n",
+	bgStartFollowUp:             "用 `limitping bg status` 查看状态，用 `limitping bg stop` 停止。",
+	bgStopWasStaleFmt:           "后台监听原本未在运行（已清理失效的 pid %d）。\n",
+	bgStoppedFmt:                "已停止后台监听（pid %d）。\n",
+	bgStopTimeoutFmt:            "后台监听 pid %d 在 5 秒内未退出；状态已保留\n",
+	bgAccountRemovedFmt:         "  %s：已从配置中移除\n",
+	bgAccountStoreChangedFmt:    "  %s：凭据存储已变化；请重启后台监听\n",
+	bgNoLogYetFmt:               "暂无日志文件：%s\n",
 
 	configShort:     "管理配置文件",
 	configInitShort: "写入默认配置文件",
@@ -877,23 +913,25 @@ Provider 下设置则只覆盖该 Provider。时段外 watch 会等到下一次�
 	hooksShort: "管理 Claude/Codex 钩子，精确判断会话是否正在运行",
 	hooksLong: `管理用于判断 Claude Code 或 Codex 会话是否真正处于对话进行中（而非仅仅进程存在）的钩子。
 
-安装后，limitping 会在你正在使用时推迟 ping，并在一轮对话结束后恢复。未安装钩子时，Claude 改用 Claude Code 自己的会话列表（'claude agents'）判断，Codex 改用它自己的会话日志（~/.codex/sessions）判断。安装脚本会自动装好这些钩子；'limitping hooks status' 可检查它们是否仍在、是否最新，以及（Codex）是否已信任。`,
+安装后，limitping 会在你正在使用时推迟 ping，并在一轮对话结束后恢复。未安装钩子时，Claude 账户没有活跃任务信号，Codex 则改用该账户自己的会话日志（账户目录下的 sessions）判断。安装脚本只在原生 CLI 目录存在时安装钩子;'limitping hooks install' 可覆盖所有已配置账户，'limitping hooks status' 可检查它们是否仍在、是否最新，以及（Codex）是否已信任。`,
 	hooksInstallShort: "在 Claude/Codex 配置中注册 limitping 的钩子",
-	hooksInstallLong: `在 ~/.claude/settings.json 和 ~/.codex/hooks.json 中注册 limitping 的钩子（保留已有配置，并写入 .bak 备份）。
+	hooksInstallLong: `在每个 Claude 账户的 settings.json 和每个 Codex 账户的 hooks.json（都位于该账户的 credential_dir 内）中注册 limitping 的钩子（保留已有配置，并写入 .bak 备份）。
 
 参数:
-  provider  可选。取值: claude、codex、all。默认是 all。
+  selector  可选。种类 claude 或 codex 会选择该类型的所有账户；kind:name
+            选择一个账户；all 表示全部。默认是 all。
 
-Claude Code 会自动加载钩子；Codex 需要一次性信任：在 Codex 中运行 /hooks 启用它们。
+Claude Code 会自动加载钩子；Codex 需要为每个账户一次性信任：在 Codex 中运行 /hooks 启用它们。
 
 示例:
   limitping hooks install
   limitping hooks install claude`,
 	hooksUninstallShort: "从 Claude/Codex 配置中移除 limitping 的钩子",
-	hooksUninstallLong: `仅从 ~/.claude/settings.json 和 ~/.codex/hooks.json 中移除 limitping 的钩子条目，保留你的其他钩子（会写入 .bak 备份）。
+	hooksUninstallLong: `仅从每个 Claude 账户的 settings.json 和每个 Codex 账户的 hooks.json（都位于该账户的 credential_dir 内）中移除 limitping 的钩子条目，保留你的其他钩子（会写入 .bak 备份）。
 
 参数:
-  provider  可选。取值: claude、codex、all。默认是 all。
+  selector  可选。种类 claude 或 codex 会选择该类型的所有账户；kind:name
+            选择一个账户；all 表示全部。默认是 all。
 
 示例:
   limitping hooks uninstall
@@ -905,10 +943,12 @@ Claude Code 会自动加载钩子；Codex 需要一次性信任：在 Codex 中�
 
 	hooksStatusShort:     "检查 Claude/Codex 钩子是否已安装、是否最新，以及（Codex）是否已信任",
 	hooksStatusLineFmt:   "%-7s %s  (%s)\n",
+	hooksNoAccounts:      "未配置支持 hooks 的账户\n",
 	hooksStateOff:        "未安装",
 	hooksStateOK:         "已安装",
 	hooksStateOutdated:   "需要更新",
 	hooksStateMissing:    "已丢失",
+	hooksStateInvalid:    "无法解析",
 	hooksMissingFmt:      "⚠ %s 钩子已从 %s 中消失（可能被其他工具改写）— 运行 `limitping hooks install %s`\n",
 	hooksOutdatedFmt:     "⚠ %s 钩子不是最新 — 运行 `limitping hooks install %s`\n",
 	hooksTrustUnknownFmt: "        无法向 Codex 确认是否已信任：%v\n",

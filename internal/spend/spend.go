@@ -77,22 +77,22 @@ type sink func(at time.Time, model string, tokens pricing.Tokens)
 // day and week cost no reading beyond what the month already does. An unknown
 // provider yields unavailable periods rather than an error: reading local
 // transcripts is a best-effort extra, never a reason for status to fail.
-func Summarize(ctx context.Context, provider string, at time.Time) (Summary, error) {
+func Summarize(ctx context.Context, kind, credentialDir string, at time.Time) (Summary, error) {
 	day := startOfDay(at)
 	week := day.AddDate(0, 0, -(int(day.Weekday())+6)%7)
 	month := time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, day.Location())
 	s := Summary{
-		Today: Period{Provider: provider, Start: day, End: day.AddDate(0, 0, 1), Priced: true},
-		Week:  Period{Provider: provider, Start: week, End: week.AddDate(0, 0, 7), Priced: true},
-		Month: Period{Provider: provider, Start: month, End: month.AddDate(0, 1, 0), Priced: true},
+		Today: Period{Provider: kind, Start: day, End: day.AddDate(0, 0, 1), Priced: true},
+		Week:  Period{Provider: kind, Start: week, End: week.AddDate(0, 0, 7), Priced: true},
+		Month: Period{Provider: kind, Start: month, End: month.AddDate(0, 1, 0), Priced: true},
 	}
 
 	var read func(since time.Time, add sink) (bool, error)
-	switch provider {
+	switch kind {
 	case "claude":
-		read = readClaude
+		read = func(since time.Time, add sink) (bool, error) { return readClaude(credentialDir, since, add) }
 	case "codex":
-		read = readCodex
+		read = func(since time.Time, add sink) (bool, error) { return readCodex(credentialDir, since, add) }
 	default:
 		return s, nil
 	}

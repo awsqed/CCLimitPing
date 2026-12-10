@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wavever/CCLimitPing/internal/config"
 	"github.com/wavever/CCLimitPing/internal/usage"
 )
 
@@ -37,7 +38,9 @@ func fakeClaudeConfigDir(t *testing.T, org string) {
 }
 
 func testClaude() *Claude {
-	return &Claude{auth: staticTokenSource{token: "oauth-token"}}
+	c := NewClaude(testClaudeAccount(config.ProviderConfig{}))
+	c.auth = staticTokenSource{token: "oauth-token"}
+	return c
 }
 
 func jsonResponse(req *http.Request, status int, body string) *http.Response {
@@ -273,7 +276,7 @@ func TestClaudeReadUsageNeverReadsResetCards(t *testing.T) {
 	for _, autoRedeem := range []bool{false, true} {
 		usageReads, cardReads := claudeCardsTransport(t, http.StatusOK)
 		c := testClaude()
-		c.cfg.AutoRedeem = autoRedeem
+		c.account.ProviderConfig.AutoRedeem = autoRedeem
 		for i := 0; i < 2; i++ {
 			u, err := c.ReadUsage(context.Background())
 			if err != nil {
@@ -526,7 +529,7 @@ func TestClaudeRedeemResetCreditReportsUnsettledClaims(t *testing.T) {
 		if !strings.Contains(err.Error(), "Trying again is safe") {
 			t.Fatalf("body %s: err = %v, want it to say a retry is safe", body, err)
 		}
-		if _, ok := (pendingClaims{provider: "claude"}).lookup("g", testClaudeOrg, time.Now()); !ok {
+		if _, ok := (pendingClaims{key: config.AccountKey{Kind: "claude", Name: "default"}}).lookup("g", testClaudeOrg, time.Now()); !ok {
 			t.Fatalf("body %s: the claim in doubt was not recorded", body)
 		}
 	}
@@ -635,7 +638,7 @@ func TestClaudeClaimRefusedWithAClientErrorIsDefinite(t *testing.T) {
 	if s != claimRefused {
 		t.Fatalf("settlement = %v, want refused", s)
 	}
-	if _, ok := (pendingClaims{provider: "claude"}).lookup("g", testClaudeOrg, time.Now()); ok {
+	if _, ok := (pendingClaims{key: config.AccountKey{Kind: "claude", Name: "default"}}).lookup("g", testClaudeOrg, time.Now()); ok {
 		t.Fatal("a refused claim was recorded as in doubt")
 	}
 	if _, _, err := c.claim(context.Background(), credit, c.attempts.key(base)); err == nil {
@@ -840,7 +843,7 @@ func TestClaudeAutoRedeemRepeatsAnotherProcesssClaimInDoubt(t *testing.T) {
 	_, ids := claudeAutoRedeemTransport(t, func() (int, string) {
 		return http.StatusOK, claudeCardsBody(expiresAt, 2, false, `"exhausted": []`)
 	}, `{"result":"reset"}`)
-	if err := (pendingClaims{provider: "claude"}).settle("g",
+	if err := (pendingClaims{key: config.AccountKey{Kind: "claude", Name: "default"}}).settle("g",
 		pendingClaim{Account: testClaudeOrg, ResetsLeft: 2, RequestID: "from-the-other-process", At: time.Now()}, claimInDoubt); err != nil {
 		t.Fatal(err)
 	}

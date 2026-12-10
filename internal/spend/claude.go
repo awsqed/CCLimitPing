@@ -3,9 +3,7 @@ package spend
 import (
 	"bytes"
 	"encoding/json"
-	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/wavever/CCLimitPing/internal/pricing"
@@ -48,7 +46,7 @@ type claudeRequest struct {
 
 // readClaude feeds add every Claude Code request made at or after since,
 // reporting whether Claude Code has a transcript directory here at all.
-func readClaude(since time.Time, add sink) (bool, error) {
+func readClaude(credentialDir string, since time.Time, add sink) (bool, error) {
 	// Claude Code writes the same assistant message once per stream update, so
 	// roughly half the usage lines in a transcript are repeats of a request.
 	// Only the last carries the final output count — an early one can report a
@@ -59,11 +57,8 @@ func readClaude(since time.Time, add sink) (bool, error) {
 	available := false
 	var firstErr error
 
-	for _, root := range claudeRoots() {
-		projects := filepath.Join(root, "projects")
-		if !dirExists(projects) {
-			continue
-		}
+	projects := filepath.Join(credentialDir, "projects")
+	if dirExists(projects) {
 		available = true
 		files, err := transcripts(projects, since)
 		if err != nil && firstErr == nil {
@@ -121,27 +116,4 @@ func readClaudeFile(path string, since time.Time, requests map[string]*claudeReq
 		}
 		requests[key] = &claudeRequest{at: at, model: e.Message.Model, tokens: tokens}
 	})
-}
-
-// claudeRoots returns the directories that hold Claude Code's transcripts:
-// $CLAUDE_CONFIG_DIR when set (the CLI accepts a comma-separated list), else
-// both well-known locations.
-func claudeRoots() []string {
-	if v := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); v != "" {
-		var out []string
-		for _, dir := range strings.Split(v, ",") {
-			if dir = strings.TrimSpace(dir); dir != "" {
-				out = append(out, dir)
-			}
-		}
-		return out
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	return []string{
-		filepath.Join(home, ".claude"),
-		filepath.Join(home, ".config", "claude"),
-	}
 }

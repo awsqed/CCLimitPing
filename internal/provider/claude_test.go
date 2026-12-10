@@ -49,7 +49,7 @@ const claudeHelpWithIsolationFlags = `Options:
 
 func TestClaudeTriggerIsolatesThePing(t *testing.T) {
 	fakeClaudeHelp(t, claudeHelpWithIsolationFlags)
-	c := NewClaude(config.ProviderConfig{Prompt: ".", Model: "haiku"})
+	c := NewClaude(testClaudeAccount(config.ProviderConfig{Prompt: ".", Model: "haiku"}))
 	res, err := c.Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatalf("dry-run trigger: %v", err)
@@ -88,7 +88,7 @@ func TestClaudeFlagSupportedIgnoresMentionsInDescriptions(t *testing.T) {
 // session then exits cleanly having started no window.
 func TestClaudeTriggerEndsOptionsBeforeThePrompt(t *testing.T) {
 	fakeClaudeHelp(t, claudeHelpWithIsolationFlags)
-	c := NewClaude(config.ProviderConfig{Prompt: "ping", ExtraArgs: []string{"--allowedTools", "Read", "Edit"}})
+	c := NewClaude(testClaudeAccount(config.ProviderConfig{Prompt: "ping", ExtraArgs: []string{"--allowedTools", "Read", "Edit"}}))
 	res, err := c.Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatalf("dry-run trigger: %v", err)
@@ -112,7 +112,7 @@ func TestClaudeTrustPromptIsAnError(t *testing.T) {
 
 func TestClaudeTriggerLeavesUserFlagsAlone(t *testing.T) {
 	fakeClaudeHelp(t, claudeHelpWithIsolationFlags)
-	c := NewClaude(config.ProviderConfig{Prompt: ".", ExtraArgs: []string{"--settings=/etc/ping.json", "--tools", "Read"}})
+	c := NewClaude(testClaudeAccount(config.ProviderConfig{Prompt: ".", ExtraArgs: []string{"--settings=/etc/ping.json", "--tools", "Read"}}))
 	res, err := c.Trigger(context.Background(), true)
 	if err != nil {
 		t.Fatalf("dry-run trigger: %v", err)
@@ -136,7 +136,7 @@ func TestRemoveClaudePingTranscript(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	removeClaudePingTranscript(id)
+	NewClaude(testClaudeAccount(config.ProviderConfig{})).removePingTranscript(id)
 	if _, err := os.Stat(filepath.Join(project, id+".jsonl")); !os.IsNotExist(err) {
 		t.Fatalf("transcript still there: %v", err)
 	}
@@ -150,14 +150,14 @@ func TestRemoveClaudePingTranscript(t *testing.T) {
 
 func TestClaudeTriggerDryRunUsesInteractiveCommand(t *testing.T) {
 	fakeClaudeHelp(t, "")
-	c := NewClaude(config.ProviderConfig{
+	c := NewClaude(testClaudeAccount(config.ProviderConfig{
 		Prompt: ".",
 		Model:  "haiku",
 		ExtraArgs: []string{
 			"--max-turns", "1",
 			"--output-format", "json",
 		},
-	})
+	}))
 
 	res, err := c.Trigger(context.Background(), true)
 	if err != nil {

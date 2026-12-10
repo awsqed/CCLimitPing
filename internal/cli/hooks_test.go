@@ -5,6 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/wavever/CCLimitPing/internal/config"
+)
+
+var (
+	hookTestClaude = config.Account{Key: config.AccountKey{Kind: "claude", Name: "default"}, CredentialDir: "/tmp/claude"}
+	hookTestCodex  = config.Account{Key: config.AccountKey{Kind: "codex", Name: "default"}, CredentialDir: "/tmp/codex"}
 )
 
 func readJSONFile(t *testing.T, path string) map[string]any {
@@ -32,7 +39,7 @@ func eventGroups(t *testing.T, root map[string]any, event string) []any {
 
 func TestApplyHooksInstallCreatesFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".claude", "settings.json")
-	spec := claudeSpec("/usr/local/bin/limitping")
+	spec := claudeSpec("/usr/local/bin/limitping", hookTestClaude)
 
 	changed, err := applyHooks(path, spec, true)
 	if err != nil {
@@ -71,7 +78,7 @@ func TestApplyHooksPreservesForeignSettings(t *testing.T) {
 	if err := os.WriteFile(path, []byte(existing), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	spec := claudeSpec("/usr/local/bin/limitping")
+	spec := claudeSpec("/usr/local/bin/limitping", hookTestClaude)
 
 	if _, err := applyHooks(path, spec, true); err != nil {
 		t.Fatalf("install: %v", err)
@@ -113,7 +120,7 @@ func TestApplyHooksPreservesForeignSettings(t *testing.T) {
 
 func TestApplyHooksInstallIsIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hooks.json")
-	spec := codexSpec("/usr/local/bin/limitping")
+	spec := codexSpec("/usr/local/bin/limitping", hookTestCodex)
 
 	for i := 0; i < 3; i++ {
 		if _, err := applyHooks(path, spec, true); err != nil {
@@ -131,7 +138,7 @@ func TestApplyHooksInstallIsIdempotent(t *testing.T) {
 
 func TestApplyHooksUninstallRemovesEmptyHooksKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hooks.json")
-	spec := codexSpec("/usr/local/bin/limitping")
+	spec := codexSpec("/usr/local/bin/limitping", hookTestCodex)
 
 	if _, err := applyHooks(path, spec, true); err != nil {
 		t.Fatal(err)
@@ -149,7 +156,7 @@ func TestApplyHooksUninstallRemovesEmptyHooksKey(t *testing.T) {
 func TestApplyHooksUninstallWithoutFileIsNoop(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hooks.json")
 
-	changed, err := applyHooks(path, codexSpec("limitping"), false)
+	changed, err := applyHooks(path, codexSpec("limitping", hookTestCodex), false)
 	if err != nil {
 		t.Fatalf("uninstall: %v", err)
 	}
@@ -166,7 +173,7 @@ func TestApplyHooksRejectsMalformedJSON(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{broken`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := applyHooks(path, claudeSpec("limitping"), true); err == nil {
+	if _, err := applyHooks(path, claudeSpec("limitping", hookTestClaude), true); err == nil {
 		t.Fatal("applyHooks overwrote a malformed settings file")
 	}
 	// The broken file must be untouched, not clobbered.
@@ -177,7 +184,7 @@ func TestApplyHooksRejectsMalformedJSON(t *testing.T) {
 }
 
 func TestProviderHookSpecsRecognizeTheirOwnHandlers(t *testing.T) {
-	claude := claudeSpec("/usr/local/bin/limitping")
+	claude := claudeSpec("/usr/local/bin/limitping", hookTestClaude)
 	if !claude.isOurs(claude.handler) {
 		t.Fatal("claude spec does not recognize its own handler")
 	}
@@ -185,7 +192,7 @@ func TestProviderHookSpecsRecognizeTheirOwnHandlers(t *testing.T) {
 		t.Fatal("claude spec claims the codex handler")
 	}
 
-	codex := codexSpec("/usr/local/bin/limitping")
+	codex := codexSpec("/usr/local/bin/limitping", hookTestCodex)
 	if !codex.isOurs(codex.handler) {
 		t.Fatal("codex spec does not recognize its own handler")
 	}
@@ -200,5 +207,121 @@ func TestQuoteCmd(t *testing.T) {
 	}
 	if got := quoteCmd("/Users/x y/limitping"); got != `"/Users/x y/limitping"` {
 		t.Fatalf("quoteCmd = %q, want quoted", got)
+	}
+}
+
+func TestUninstallRemovesOnlyRecognizedHandlersFromAMixedGroup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hooks.json")
+	root := map[string]any{"hooks": map[string]any{
+		"Stop": []any{map[string]any{"matcher": "mixed", "hooks": []any{
+			map[string]any{"type": "command", "command": "other-tool notify"},
+			map[string]any{"type": "command", "command": "limitping hook codex:default"},
+			map[string]any{"type": "command", "command": "third-tool audit"},
+		}}},
+	}}
+	raw, _ := json.Marshal(root)
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := applyHooks(path, codexSpec("limitping", hookTestCodex), false); err != nil {
+		t.Fatal(err)
+	}
+	got := readJSONFile(t, path)
+	groups := eventGroups(t, got, "Stop")
+	if len(groups) != 1 {
+		t.Fatalf("Stop groups = %v, want the mixed group preserved", groups)
+	}
+	group := groups[0].(map[string]any)
+	if group["matcher"] != "mixed" {
+		t.Fatalf("matcher = %v, want mixed", group["matcher"])
+	}
+	handlers := group["hooks"].([]any)
+	if len(handlers) != 2 {
+		t.Fatalf("handlers = %v, want the two foreign siblings", handlers)
+	}
+	for _, h := range handlers {
+		if codexSpec("limitping", hookTestCodex).isOurs(h.(map[string]any)) {
+			t.Fatalf("recognized handler survived: %v", h)
+		}
+	}
+}
+
+func TestMergeHooksCleansRecognizedHandlersOnAnyEvent(t *testing.T) {
+	spec := claudeSpec("/bin/limitping", hookTestClaude)
+	old := map[string]any{
+		"hooks": map[string]any{
+			"OldEvent": []any{
+				map[string]any{
+					"matcher": "keep-me",
+					"hooks": []any{
+						spec.handler,
+						map[string]any{"type": "command", "command": "other-tool"},
+					},
+				},
+			},
+		},
+	}
+	mergeHooks(old, spec, false)
+	hooks := old["hooks"].(map[string]any)
+	arr, ok := hooks["OldEvent"].([]any)
+	if !ok || len(arr) != 1 {
+		t.Fatalf("OldEvent = %#v, want the foreign group preserved", hooks["OldEvent"])
+	}
+	group := arr[0].(map[string]any)
+	if group["matcher"] != "keep-me" {
+		t.Fatalf("matcher metadata lost: %#v", group)
+	}
+	handlers := group["hooks"].([]any)
+	if len(handlers) != 1 || handlers[0].(map[string]any)["command"] != "other-tool" {
+		t.Fatalf("foreign sibling = %#v", handlers)
+	}
+
+	// Installing removes the same stale registration and leaves the required
+	// events populated.
+	mergeHooks(old, spec, true)
+	hooks = old["hooks"].(map[string]any)
+	oldArr, ok := hooks["OldEvent"].([]any)
+	if !ok || len(oldArr) != 1 {
+		t.Fatalf("foreign OldEvent sibling was dropped: %#v", hooks["OldEvent"])
+	}
+	for _, event := range spec.events {
+		if arr, _ := hooks[event].([]any); len(arr) == 0 {
+			t.Fatalf("%s missing after install", event)
+		}
+	}
+}
+
+func TestApplyHooksRefusesEmptyOrInvalidFiles(t *testing.T) {
+	spec := claudeSpec("/bin/limitping", hookTestClaude)
+	for _, body := range []string{"", " \n\t", "{not json"} {
+		path := filepath.Join(t.TempDir(), "settings.json")
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := applyHooks(path, spec, true); err == nil {
+			t.Fatalf("applyHooks accepted %q", body)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != body {
+			t.Fatalf("invalid file was rewritten: %q (err %v)", got, err)
+		}
+		if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+			t.Fatalf("invalid file was backed up before failing: %v", err)
+		}
+	}
+}
+
+func TestCheckHooksReportsAnUnreadableFile(t *testing.T) {
+	isolatedHookConfigs(t)
+	account := hookAccount(t, "claude")
+	path, _, err := providerHookSpec(account, "limitping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(" \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ := checkHooks(account); state != hooksInvalid {
+		t.Fatalf("state = %v, want invalid", state)
 	}
 }

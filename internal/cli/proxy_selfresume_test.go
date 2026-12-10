@@ -8,17 +8,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wavever/CCLimitPing/internal/auth"
 	"github.com/wavever/CCLimitPing/internal/provider"
 )
 
-func shortSelfResumeWait(t *testing.T, sessions func(context.Context) ([]provider.ClaudeSession, error)) {
+func shortSelfResumeWait(t *testing.T, sessions func(context.Context, auth.ClaudeLocation) ([]provider.ClaudeSession, error)) {
 	t.Helper()
 	oldGrace, oldPoll, oldSessions := claudeSelfResumeGrace, claudeSelfResumePoll, claudeSessions
 	claudeSelfResumeGrace, claudeSelfResumePoll, claudeSessions = 50*time.Millisecond, 5*time.Millisecond, sessions
 	t.Cleanup(func() { claudeSelfResumeGrace, claudeSelfResumePoll, claudeSessions = oldGrace, oldPoll, oldSessions })
 }
 
-func noSessions(context.Context) ([]provider.ClaudeSession, error) {
+func noSessions(context.Context, auth.ClaudeLocation) ([]provider.ClaudeSession, error) {
 	return nil, errors.New("unavailable")
 }
 
@@ -61,28 +62,42 @@ func TestClaudeSelfResumedOnAnnouncement(t *testing.T) {
 	shortSelfResumeWait(t, noSessions)
 	d := &limitDetector{sig: &limitSignal{}}
 	_, _ = d.Write([]byte("Usage limit available again · continuing now"))
-	if !claudeSelfResumed(context.Background(), d, 42, nil) {
+	if !claudeSelfResumed(context.Background(), d, 42, nil, auth.ClaudeLocation{}) {
 		t.Fatal("an announced resume must stop the proxy from typing the message too")
 	}
 }
 
 func TestClaudeSelfResumedWhenItsSessionIsBusy(t *testing.T) {
-	shortSelfResumeWait(t, func(context.Context) ([]provider.ClaudeSession, error) {
+	shortSelfResumeWait(t, func(context.Context, auth.ClaudeLocation) ([]provider.ClaudeSession, error) {
 		return []provider.ClaudeSession{
 			{PID: 7, Status: "busy"}, // somebody else's session
 			{PID: 42, Status: "busy"},
 		}, nil
 	})
-	if !claudeSelfResumed(context.Background(), &limitDetector{sig: &limitSignal{}}, 42, nil) {
+	if !claudeSelfResumed(context.Background(), &limitDetector{sig: &limitSignal{}}, 42, nil, auth.ClaudeLocation{DefaultStore: true}) {
 		t.Fatal("this session running a turn means it resumed")
 	}
 }
 
+func TestClaudeSelfResumeDoesNotQuerySessionsForAnExplicitStore(t *testing.T) {
+	called := false
+	shortSelfResumeWait(t, func(context.Context, auth.ClaudeLocation) ([]provider.ClaudeSession, error) {
+		called = true
+		return []provider.ClaudeSession{{PID: 42, Status: "busy"}}, nil
+	})
+	if claudeSelfResumed(context.Background(), &limitDetector{sig: &limitSignal{}}, 42, nil, auth.ClaudeLocation{Dir: t.TempDir()}) {
+		t.Fatal("an explicit store must not be judged self-resumed from another store's session list")
+	}
+	if called {
+		t.Fatal("queried claude agents for an explicit store")
+	}
+}
+
 func TestClaudeNotSelfResumedOnlyBecauseAnotherSessionIsBusy(t *testing.T) {
-	shortSelfResumeWait(t, func(context.Context) ([]provider.ClaudeSession, error) {
+	shortSelfResumeWait(t, func(context.Context, auth.ClaudeLocation) ([]provider.ClaudeSession, error) {
 		return []provider.ClaudeSession{{PID: 7, Status: "busy"}, {PID: 42, Status: "idle"}}, nil
 	})
-	if claudeSelfResumed(context.Background(), &limitDetector{sig: &limitSignal{}}, 42, nil) {
+	if claudeSelfResumed(context.Background(), &limitDetector{sig: &limitSignal{}}, 42, nil, auth.ClaudeLocation{DefaultStore: true}) {
 		t.Fatal("another session's turn says nothing about this one")
 	}
 }
@@ -93,7 +108,7 @@ func TestClaudeNotSelfResumedWhenItGivesUp(t *testing.T) {
 	d := &limitDetector{sig: &limitSignal{}}
 	_, _ = d.Write([]byte("Automatic continue stopped · this task will not resume on its own"))
 	done := make(chan bool, 1)
-	go func() { done <- claudeSelfResumed(context.Background(), d, 42, nil) }()
+	go func() { done <- claudeSelfResumed(context.Background(), d, 42, nil, auth.ClaudeLocation{}) }()
 	select {
 	case resumed := <-done:
 		if resumed {
@@ -124,7 +139,7 @@ func TestRotateLogKeepsOnePreviousBatch(t *testing.T) {
 
 func TestClaudeNotSelfResumedAfterGrace(t *testing.T) {
 	shortSelfResumeWait(t, noSessions)
-	if claudeSelfResumed(context.Background(), &limitDetector{sig: &limitSignal{}}, 42, nil) {
+	if claudeSelfResumed(context.Background(), &limitDetector{sig: &limitSignal{}}, 42, nil, auth.ClaudeLocation{}) {
 		t.Fatal("silence (e.g. a Claude Code that cannot resume) must fall back to typing the message")
 	}
 }

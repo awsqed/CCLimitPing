@@ -2,17 +2,17 @@ package provider
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/wavever/CCLimitPing/internal/activity"
+	"github.com/wavever/CCLimitPing/internal/auth"
 	"github.com/wavever/CCLimitPing/internal/config"
 )
 
 func fakeClaudeAgents(t *testing.T, out string, err error) {
 	t.Helper()
 	old := claudeAgentsOutput
-	claudeAgentsOutput = func(context.Context) ([]byte, error) { return []byte(out), err }
+	claudeAgentsOutput = func(context.Context, auth.ClaudeLocation) ([]byte, error) { return []byte(out), err }
 	t.Cleanup(func() { claudeAgentsOutput = old })
 }
 
@@ -21,33 +21,34 @@ const claudeAgentsSample = `[
   {"pid": 12, "id": "b6344a1d", "cwd": "/b", "kind": "background", "sessionId": "b6344a1d-9e83", "name": "", "status": "busy", "state": "working"}
 ]`
 
-func TestClaudeActiveTaskFallsBackToSessionList(t *testing.T) {
+func TestClaudeActiveTaskIgnoresSessionListWithoutHooks(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // no hooks installed
 	fakeClaudeAgents(t, claudeAgentsSample, nil)
 
-	desc, active, err := NewClaude(config.ProviderConfig{}).ActiveTask(context.Background())
-	if err != nil || !active || desc != "session b6344a1d" {
-		t.Fatalf("ActiveTask = %q, %t, %v; want the busy background session", desc, active, err)
+	if _, active, err := NewClaude(testClaudeAccount(config.ProviderConfig{})).ActiveTask(context.Background()); active || err != nil {
+		t.Fatalf("active=%t err=%v: without hooks a session list must not block the ping", active, err)
 	}
 }
 
-func TestClaudeActiveTaskWithoutSessionListJustPings(t *testing.T) {
+func TestClaudeActiveTaskUsesHooks(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	fakeClaudeAgents(t, "", errors.New("unknown command 'agents'"))
-
-	if _, active, err := NewClaude(config.ProviderConfig{}).ActiveTask(context.Background()); active || err != nil {
-		t.Fatalf("active=%t err=%v: an old Claude Code must not block or fail the ping", active, err)
-	}
-}
-
-func TestClaudeActiveTaskPrefersHooks(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	if err := activity.SetEnabled("claude", true); err != nil {
+	key := config.AccountKey{Kind: "claude", Name: "default"}
+	if err := activity.SetEnabled(key, true); err != nil {
 		t.Fatal(err)
 	}
-	fakeClaudeAgents(t, claudeAgentsSample, nil)
+	if err := activity.Mark(key, "sess-1", "UserPromptSubmit"); err != nil {
+		t.Fatal(err)
+	}
+	desc, active, err := NewClaude(testClaudeAccount(config.ProviderConfig{})).ActiveTask(context.Background())
+	if err != nil || !active || desc == "" {
+		t.Fatalf("ActiveTask = %q, %t, %v; want the hook-marked session", desc, active, err)
+	}
+}
 
-	if _, active, _ := NewClaude(config.ProviderConfig{}).ActiveTask(context.Background()); active {
-		t.Fatal("with hooks installed their signal decides, and no hook marked a session active")
+func TestClaudeActiveTaskWithoutHooksJustPings(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	if _, active, err := NewClaude(testClaudeAccount(config.ProviderConfig{})).ActiveTask(context.Background()); active || err != nil {
+		t.Fatalf("active=%t err=%v: no hooks means no activity signal", active, err)
 	}
 }
